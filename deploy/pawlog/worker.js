@@ -33,8 +33,9 @@ async function upload(request, env) {
   const stored = await env.BUCKET.put(keyFor(id),JSON.stringify(storedImages),{
     onlyIf:{etagDoesNotMatch:'*'},customMetadata:{id,capturedAt,wasteDetected:String(wasteDetected)}
   });
-  if (!stored) return json({id},200);
-  return json({id},201);
+  const metadata = stored ? {id,capturedAt,wasteDetected:String(wasteDetected)} : (await env.BUCKET.head(keyFor(id))).customMetadata;
+  await insertVisit(env,metadata);
+  return json({id},stored ? 201 : 200);
 }
 
 async function saveObservation(request,env,id) {
@@ -76,31 +77,63 @@ async function saveObservation(request,env,id) {
   const options = {customMetadata:metadata};
   if (body.status === 'failed') options.onlyIf = {etagDoesNotMatch:'*'};
   await env.BUCKET.put(key,'',options);
+  // Read the saved value: a failed retry must not overwrite a complete result.
+  const saved = await env.BUCKET.head(key);
+  await insertVisit(env,visit.customMetadata);
+  await env.DB.prepare('UPDATE history SET analysis_status=?, observation=? WHERE id=?')
+    .bind(saved.customMetadata.status,saved.customMetadata.observation || null,id).run();
   return json({id});
 }
 
+async function insertVisit(env,m) {
+  await env.DB.prepare('INSERT OR IGNORE INTO history(id,captured_at,waste_detected) VALUES(?,?,?)')
+    .bind(m.id,m.capturedAt,m.wasteDetected==='true' ? 1 : 0).run();
+}
+
 async function listVisits(env) {
-  const objects = [];
-  let cursor;
-  do {
-    const page = await env.BUCKET.list({prefix:'vision-visits/',include:['customMetadata'],cursor});
-    objects.push(...page.objects);
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor);
-  const byKey = new Map(objects.map(object=>[object.key,object.customMetadata]));
-  return json(objects.filter(object=>object.customMetadata?.id).map(({key,customMetadata:m})=>{
-    const analysis = byKey.get(key+'/observation');
-    return {
-      id:m.id,capturedAt:m.capturedAt,wasteDetected:m.wasteDetected==='true',
-      analysisStatus:analysis?.status,
-      observation:analysis?.observation ? JSON.parse(analysis.observation) : undefined,
-    };
-  }).sort((a,b)=>Date.parse(b.capturedAt)-Date.parse(a.capturedAt)).slice(0,100));
+  const {results} = await env.DB.prepare('SELECT * FROM history ORDER BY julianday(captured_at) DESC, id DESC LIMIT 100').all();
+  return json(results.map(row=>({id:row.id,capturedAt:row.captured_at,wasteDetected:!!row.waste_detected,
+    analysisStatus:row.analysis_status || undefined,observation:row.observation ? JSON.parse(row.observation) : undefined})));
+}
+
+async function migrateHistory(request,env) {
+  if (!authorizedUpload(request,env)) return json({error:'Unauthorized'},401);
+  // One R2 page per request keeps backfills bounded. The caller follows the cursor.
+  const cursor = new URL(request.url).searchParams.get('cursor') || undefined;
+  const page = await env.BUCKET.list({prefix:'vision-visits/',include:['customMetadata'],cursor,limit:100});
+  let imported = 0;
+  for (const object of page.objects) {
+    const m = object.customMetadata;
+    if (!m?.id) continue;
+    await insertVisit(env,m);
+    const analysis = await env.BUCKET.head(object.key+'/observation');
+    if (analysis) await env.DB.prepare('UPDATE history SET analysis_status=?, observation=? WHERE id=? AND analysis_status IS NULL')
+      .bind(analysis.customMetadata.status,analysis.customMetadata.observation || null,m.id).run();
+    imported++;
+  }
+  return json({imported,cursor:page.truncated ? page.cursor : null});
 }
 
 export default {
   async fetch(request,env) {
     const path = new URL(request.url).pathname;
+    if (path==='/api/database/history') {
+      if (request.method!=='GET') return json({error:'Read-only endpoint'},405);
+      const value = new URL(request.url).searchParams.get('offset') || '0';
+      if (!/^\d{1,9}$/.test(value)) return json({error:'Invalid offset'},400);
+      const offset = Number(value);
+      const [schema,count,page] = await Promise.all([
+        env.DB.prepare('PRAGMA table_info(history)').all(),
+        env.DB.prepare('SELECT COUNT(*) AS total FROM history').all(),
+        env.DB.prepare('SELECT * FROM history ORDER BY julianday(captured_at) DESC, id DESC LIMIT 25 OFFSET ?').bind(offset).all(),
+      ]);
+      return json({database:'Cloudflare D1',binding:'DB',table:'history',columns:schema.results,
+        total:count.results[0].total,offset,limit:25,rows:page.results});
+    }
+    if (path==='/api/history-migrate') {
+      if (request.method!=='POST') return json({error:'Method not allowed'},405);
+      return migrateHistory(request,env);
+    }
     const recordPath = path.match(/^\/api\/vision-visits\/(auto-\d{8}-\d{6}-\d{6})$/);
     if (recordPath) {
       if (request.method !== 'DELETE') return json({error:'Method not allowed'},405);
@@ -113,6 +146,7 @@ export default {
         return json({error:'Only negative detection records can be deleted'},409);
       }
       await env.BUCKET.delete([key,key+'/observation']);
+      await env.DB.prepare('DELETE FROM history WHERE id=?').bind(id).run();
       return json({id,deleted:true});
     }
     const observationPath = path.match(/^\/api\/vision-visits\/(auto-\d{8}-\d{6}-\d{6})\/observation$/);
@@ -132,8 +166,9 @@ export default {
       const bytes = Uint8Array.from(atob(stored[name]), character=>character.charCodeAt(0));
       return new Response(bytes,{headers:{...recordHeaders,'Content-Type':images[name]}});
     }
-    const asset = ASSETS[path==='/' ? '/index.html' : path];
-    if (!asset || !Object.hasOwn(ASSETS,path==='/' ? '/index.html' : path)) return new Response('Not found',{status:404});
+    const assetPath = path==='/' ? '/index.html' : path==='/database' ? '/database.html' : path;
+    const asset = ASSETS[assetPath];
+    if (!asset || !Object.hasOwn(ASSETS,assetPath)) return new Response('Not found',{status:404});
     if (request.method!=='GET' && request.method!=='HEAD') return new Response('Method not allowed',{status:405});
     const [type,body] = asset;
     return new Response(request.method==='HEAD' ? null : Uint8Array.from(atob(body), character=>character.charCodeAt(0)),{

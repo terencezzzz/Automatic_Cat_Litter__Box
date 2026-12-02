@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Database · PawLog</title><link rel="icon" href="/static/assets/pawlog.svg"><link rel="stylesheet" href="/static/database.css"><script src="/static/database.js" defer></script></head>
+<body><header><a class="brand" href="/#history"><img src="/static/assets/pawlog.svg" alt="" width="36" height="36">PawLog</a><a href="/#settings">Back to Settings</a></header>
+<main><div class="heading"><div><h1>Database</h1><p>Cloudflare D1 <span aria-hidden="true">·</span> DB <span aria-hidden="true">·</span> Read only</p></div><button id="refresh" type="button">Refresh records</button></div>
+<nav aria-label="Database tables"><span class="table-tab" aria-current="page">history</span><span id="total">Loading records…</span></nav>
+<details class="schema"><summary>Table structure <span>Fields and data types</span></summary><div class="scroll"><table><caption class="sr-only">History table structure</caption><thead><tr><th>Field</th><th>Type</th><th>Constraints</th></tr></thead><tbody id="schema"></tbody></table></div></details>
+<p id="status" role="status" aria-live="polite">Reading the live database…</p>
+<div class="workspace"><section class="records" aria-label="Database rows"><div class="scroll" tabindex="0" role="region" aria-label="History records table"><table><caption class="sr-only">Raw history records; select an ID to inspect every field.</caption><thead><tr><th scope="col">id</th><th scope="col">captured_at</th><th scope="col">waste_detected</th><th scope="col">analysis_status</th></tr></thead><tbody id="rows"><tr><td colspan="4">Loading…</td></tr></tbody></table></div><div class="pagination"><span id="range"></span><div><button id="previous" class="secondary" disabled>Previous</button><button id="next" class="secondary" disabled>Next</button></div></div></section>
+<aside aria-labelledby="detail-title"><h2 id="detail-title">Record fields</h2><p id="detail-hint">Select a record ID to inspect its values.</p><dl id="fields"></dl></aside></div>
+<p class="footnote">Live database values. <code>1</code> = waste detected; <code>0</code> = no waste detected. Photos stay in R2 and are linked from each record.</p>
+<noscript><p>Enable JavaScript to load database records.</p></noscript></main></body></html>

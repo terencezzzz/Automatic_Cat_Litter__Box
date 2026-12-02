@@ -28,6 +28,12 @@ Open `http://127.0.0.1:8080/#history`. The monitor saves each completed visit un
 
 Camera monitoring uploads completed visits by default using the existing PawLog upload credential. Use `--no-sync` for a local-only session. Hosted [PawLog History](https://pawlog-workshop-demo.shangkeytchong.chatgpt.site/#history), photos and AI observations are publicly viewable. The monitor retries pending uploads every 15 seconds and sends a positive waste photo to Groq for an observation. Previously saved visits can also be synced with `python src/vision/upload_pawlog.py --once`.
 
+Hosted History stores visit IDs, capture times, waste results and AI observations in a D1 SQL database. Photos remain in the existing R2 bucket. The API returns the newest 100 records; older records remain stored. Browser-local cat profiles and assignments are unchanged. Local preview still reads `outputs/vision/auto-*/` files.
+
+Open the read-only [Database viewer](https://pawlog-workshop-demo.shangkeytchong.chatgpt.site/database) directly, from **Database** in the desktop sidebar, or **Settings → Open database**. It displays the live `history` schema, exact stored values, total count, pages of 25 rows, and full AI observation JSON. The viewer shares the existing public History audience and exposes no arbitrary SQL or editing operations.
+
+After deploying the database schema and Worker, import existing cloud records with `python -m src.vision.migrate_pawlog_history`. This uses the existing upload key, follows bounded migration pages, and can be repeated without duplicate records or moving photos.
+
 ## Files and assets
 
 `templates/index.html` is a static app shell; `static/app.js` contains view templates and sample state; `static/app.css` contains the responsive design system. The standard-library `preview.py` serves the HTML, assets and local vision records without importing the earlier backend scaffold.

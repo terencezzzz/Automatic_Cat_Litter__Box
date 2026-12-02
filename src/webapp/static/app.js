@@ -461,7 +461,7 @@ function settings() {
     <section class="settings-section"><h2>Live camera</h2><div class="form-stack">${cameraConnectionFields(config)}</div></section>
     <div class="action-row"><button class="button" type="submit">Save camera settings</button><button class="text-link" type="button" data-action="reset-settings">Reset</button></div>
     <p class="fine spaced no-margin">Live camera settings are saved in this browser.</p></form>
-    <article class="panel"><h2>Automatic monitoring</h2><p class="fine">Set the camera IP, USB port and cleaning mode when starting PawLog on the controller PC.</p></article></div>`;
+    <article class="panel"><h2>Database</h2><p class="fine">View saved History records and their database fields.</p><a class="button secondary" href="https://pawlog-workshop-demo.shangkeytchong.chatgpt.site/database">Open database</a></article><article class="panel"><h2>Automatic monitoring</h2><p class="fine">Set the camera IP, USB port and cleaning mode when starting PawLog on the controller PC.</p></article></div>`;
 
 }
 function currentRoute() {
