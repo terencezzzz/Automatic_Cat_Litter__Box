@@ -381,8 +381,14 @@ const levelPill = visit => levelInfo[visit.level] ? pill(levelInfo[visit.level].
 
 const visitsFor = catId => catId === 'all' ? visionVisits : visionVisits.filter(visit => (visit.catId || '') === catId);
 
-function healthSummary(catId, days = 7, now = Date.now()) {
-  const recent = visitsFor(catId).filter(visit => visit.timestamp > now - days * DAY);
+// Health summary time range: 'all', '30' or '7' days. Remembered in this browser.
+const healthRanges = [['all','All'],['30','Last 30 days'],['7','Last 7 days']];
+let healthRange = '7';
+try { if (healthRanges.some(([value]) => value === localStorage.getItem('pawlog.healthRange'))) healthRange = localStorage.getItem('pawlog.healthRange'); } catch {}
+const inRange = (visit, range, now = Date.now()) => range === 'all' || visit.timestamp > now - Number(range) * DAY;
+
+function healthSummary(catId, range = '7', now = Date.now()) {
+  const recent = visitsFor(catId).filter(visit => inRange(visit, range, now));
   const count = result => recent.filter(visit => visit.result === result).length;
   return {visits:recent.length, normal:count('normal'), unusual:count('unusual') + count('blood'), unclear:count('unclear'),
     pending:recent.filter(visit => visit.level === 'pending').length};
@@ -437,13 +443,16 @@ function baselineBlock(catId, name) {
 }
 
 function healthCard(catId, showTrends = true) {
-  const summary = healthSummary(catId);
+  const summary = healthSummary(catId, healthRange);
+  const rangeLabel = healthRanges.find(([value]) => value === healthRange)[1];
   const name = catId === 'all' ? 'All cats' : catName(catId);
   const tiles = [['Normal', summary.normal, 'green'], ['Unusual', summary.unusual, summary.unusual ? 'amber' : 'neutral'], ['Hard to tell', summary.unclear, 'neutral']];
   const cats = catId === 'all' ? healthCats() : [{id:catId, name}];
-  const worst = visitsFor(catId).filter(visit => ['urgent','vet'].includes(visit.level) && visit.timestamp > Date.now() - 7 * DAY)[0];
+  const worst = visitsFor(catId).filter(visit => ['urgent','vet'].includes(visit.level) && inRange(visit, healthRange))[0];
   return `<article class="panel health-card"><div class="panel-heading"><h2>Health summary</h2>${catId !== 'all' && showTrends ? arrowLink('30-day trends', '#cat/' + (catId ? encodeURIComponent(catId) : 'unassigned')) : ''}</div>
-    <p class="fine no-margin">${escapeHtml(name)} · last 7 days · ${summary.visits} ${summary.visits === 1 ? 'visit' : 'visits'}</p>
+    <div class="segmented health-range" role="group" aria-label="Health summary time range">${healthRanges.map(([value, label]) =>
+      `<button type="button" data-action="health-range" data-range="${value}" aria-pressed="${value === healthRange}">${label}</button>`).join('')}</div>
+    <p class="fine no-margin">${escapeHtml(name)} · ${healthRange === 'all' ? 'all time' : rangeLabel.toLowerCase()} · ${summary.visits} ${summary.visits === 1 ? 'visit' : 'visits'}</p>
     <div class="health-tiles">${tiles.map(([label, value, tone]) => `<div class="health-tile ${tone}"><strong>${value}</strong><span>${label}</span></div>`).join('')}</div>
     ${summary.pending ? `<p class="fine no-margin">${summary.pending} waiting for the AI.</p>` : ''}
     ${worst ? `<div class="callout red spaced-small">${icon('info')}<p><strong>${escapeHtml(levelInfo[worst.level].label)}</strong><br>${escapeHtml(catName(worst.catId))} · ${worst.date} ${worst.time}. ${arrowLink('Open record', '#detail/' + worst.id)}</p></div>` : ''}
@@ -794,6 +803,13 @@ document.addEventListener('click',event=>{
   if(button&&!button.disabled){
     const action=button.dataset.action;
     if (action === 'usb-run' || action === 'usb-stop') { requestMotor(action.slice(4)); return; }
+    if (action === 'health-range') {
+      healthRange = button.dataset.range;
+      try { localStorage.setItem('pawlog.healthRange', healthRange); } catch {}
+      render();
+      $(`[data-action="health-range"][data-range="${healthRange}"]`)?.focus();
+      return;
+    }
     if (action === 'overview-cat') { state.overviewCat = button.dataset.id; render(); $(`[data-action="overview-cat"][data-id="${CSS.escape(button.dataset.id)}"]`)?.focus(); return; }
     if(action==='automatic-camera-urls'){
       const form=$('#settings-form');

@@ -254,3 +254,4 @@ g:hover>.chart-hit { fill: var(--canvas); }
   .health-result h3 { font-size: 1.3rem; }
   .health-badge { width: 42px; height: 42px; }
 }
+.health-range { margin: 0 0 10px; flex-wrap: wrap; }
