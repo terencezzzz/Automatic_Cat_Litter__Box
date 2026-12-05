@@ -56,21 +56,23 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         if self.headers.get('Host') != host or self.headers.get('Origin') != f'http://{host}':
             self.send_json({'error': 'Open PawLog at its local 127.0.0.1 address.'}, 403)
             return
-        cleaning = self.server.cleaning
+        cleaning = self.server.cleaning or self.server.demo
         if not cleaning or self.path not in ('/api/local/run', '/api/local/stop'):
             self.send_json({'error': 'USB controls are unavailable.'}, 404)
         elif self.path == '/api/local/stop':
-            cleaning.stop()
+            getattr(cleaning, 'stop_button', cleaning.stop)()
             self.send_json({'message': 'Stop requested'})
         elif cleaning.run_once():
             self.send_json({'message': 'Start requested'})
+        elif cleaning is self.server.demo:
+            self.send_json({'error': 'Motor is busy or the Arduino is not connected.'}, 409)
         else:
             self.send_json({'error': 'Start blocked. Check the camera, occupancy sensor and tray position.'}, 409)
 
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == '/api/local/device':
-            cleaning = self.server.cleaning
+            cleaning = self.server.cleaning or self.server.demo
             self.send_json(cleaning.snapshot() if cleaning else {})
             return
         if path == '/api/vision-visits':
@@ -116,6 +118,8 @@ def main():
     ports = parser.add_mutually_exclusive_group()
     ports.add_argument('--arduino', help='USB port for PawLogController, e.g. COM3')
     ports.add_argument('--motor-test', metavar='COM_PORT', help='Start one timed MotorTest cycle after each camera-confirmed visit')
+    ports.add_argument('--demo-motor', metavar='COM_PORT',
+                       help='Demo mode: enable the Cleaning page button to run the MotorTest or LimitSwitchMotor sketch')
     parser.add_argument('--empty-range', nargs=2, type=int, metavar=('MIN_CM', 'MAX_CM'))
     parser.add_argument('--auto-clean', action='store_true')
     parser.add_argument('--sync', action=argparse.BooleanOptionalAction, default=None,
@@ -134,10 +138,19 @@ def main():
 
     server = ThreadingHTTPServer(('127.0.0.1', args.port), partial(PreviewHandler, directory=str(WEB)))
     server.cleaning = None
+    server.demo = None
     workers = []
     done = Event()
     link = None
     motor = None
+    if args.demo_motor:
+        import sys
+
+        sys.path.insert(0, str(WEB.parent / 'vision'))
+        from demo_motor import DemoMotor
+
+        server.demo = DemoMotor(args.demo_motor)
+        workers.append(Thread(target=server.demo.loop, daemon=True))
     if args.camera:
         from .vision import camera_address, fetch_photo
         import sys
@@ -179,7 +192,10 @@ def main():
             except (OSError, RuntimeError) as error:
                 parser.exit(1, f'MotorTest ({args.motor_test}): {error}\n')
             print(f'MotorTest verified on {args.motor_test}.', flush=True)
+            server.demo = motor
         print(f'PawLog UI preview: http://127.0.0.1:{args.port}', flush=True)
+        if server.demo:
+            print(f'Motor button: open http://127.0.0.1:{args.port}/#cleaning', flush=True)
         print('Local vision records are loaded from outputs/vision. Ctrl+C to stop.', flush=True)
         for worker in workers:
             worker.start()
@@ -191,6 +207,8 @@ def main():
         done.set()
         if server.cleaning:
             server.cleaning.closed.set()
+        if server.demo:
+            server.demo.closed.set()
         for worker in started_workers:
             worker.join(timeout=2)
         if link is not None:

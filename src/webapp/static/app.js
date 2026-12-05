@@ -50,7 +50,7 @@ const state = {
   ],
   filters:defaultFilters(), sortAscending:false, selectedRecordId:'',
   cameraStream:null, cameraError:'',
-  analysisTimer:null, simTimer:null, simStage:'idle', commands:[],
+  analysisTimer:null,
   settings:{...defaultSettings(),cameraIp:loadCameraIp(),streamOverride:loadStreamOverride()},
 };
 const identityKey = 'pawlog-cat-identities-v1';
@@ -73,14 +73,26 @@ let device = {};
 let motorRequestPending = false;
 const localDashboard = location.protocol === 'http:' && location.hostname === '127.0.0.1';
 
+const motorTone = {Ready:'', Running:'blue', Starting:'blue', Blocked:'amber', Fault:'red', Disconnected:'amber'};
 function updateDevice() {
-  const panel = $('#usb-motor-panel');
+  const panel = $('#motor-panel');
   if (panel) {
-    panel.hidden = !device.motor;
-    $('#usb-hint').hidden = !!device.motor;
-    const status = [device.motor,device.result].filter(Boolean).join(' · ');
+    const connected = !!device.motor && device.motor !== 'Disconnected';
+    const label = device.motor || (localDashboard ? 'Not started' : 'Local PC only');
+    const pillElement = $('#motor-pill');
+    pillElement.className = 'pill ' + (motorTone[device.motor] ?? 'neutral');
+    pillElement.textContent = label;
+    const status = device.result || (localDashboard
+      ? 'Start PawLog with --demo-motor COM3 (your Arduino port) to enable the button.'
+      : 'Open PawLog on the PC that is connected to the Arduino.');
     if ($('#usb-status').textContent !== status) $('#usb-status').textContent = status;
     $('[data-action="usb-run"]').disabled = !device.canRun || motorRequestPending;
+    $('[data-action="usb-stop"]').disabled = !connected;
+    $('#remote-hint').hidden = localDashboard;
+    const log = $('#motor-log');
+    const lines = Array.isArray(device.log) ? device.log : [];
+    const html = lines.length ? lines.map(line => `<li>${escapeHtml(line)}</li>`).join('') : '<li class="fine">No motor messages yet.</li>';
+    if (log.innerHTML !== html) log.innerHTML = html;
   }
   const banner = $('#device-banner');
   if (banner) banner.textContent = device.motor ? 'USB · ' + device.motor : localDashboard ? 'Local PawLog' : 'PawLog history';
@@ -101,7 +113,7 @@ async function refreshDevice() {
 
 async function requestMotor(action) {
   const run = action === 'run';
-  if (run && (!device.canRun || motorRequestPending || !confirm('Run one cleaning cycle? Keep the tray in view.'))) return;
+  if (run && (!device.canRun || motorRequestPending)) return;
   if (run) motorRequestPending = true;
   updateDevice();
   try {
@@ -416,14 +428,20 @@ function cats() {
   return `${heading('My Cats','',`<button class="button" data-action="add-cat">${icon('plus')}Add a cat</button>`)}<div class="cat-grid">${state.cats.map((cat,index)=>`<article class="panel cat-profile"><div class="cat-cover ${index%2?'luna':''}">${icon('paw')}<img class="cat-avatar" src="${escapeHtml(cat.photo || asset('mochi.jpg'))}" alt="${cat.photo ? escapeHtml(cat.name) : ''}" width="83" height="83"></div><div class="cat-profile-body"><div class="cat-title"><h2>${escapeHtml(cat.name)}</h2>${pill(cat.sample ? 'Sample profile' : 'Cat profile')}</div><p>${escapeHtml(cat.breed||'Breed not set')}</p><dl class="cat-facts"><div><dt>Age</dt><dd>${cat.age === '' ? 'Age not set' : escapeHtml(cat.age) + ' years old'}</dd></div><div><dt>Assigned records</dt><dd>${visionVisits.filter(event=>event.catId===cat.id).length}</dd></div></dl><div class="cat-card-bottom"><button class="text-link" data-action="cat-history" data-id="${escapeHtml(cat.id)}">View history ${icon('arrow')}</button><button class="icon-button" data-action="edit-cat" data-id="${escapeHtml(cat.id)}" aria-label="Edit ${escapeHtml(cat.name)}">${icon('edit')}</button></div></div></article>`).join('')}<button class="panel cat-add" data-action="add-cat">${icon('cat')}<span class="text-link">${icon('plus')}Add a cat</span></button></div>`;
 }
 function cleaning() {
-  const stages=['Queued','Running','Completed'];
-  const active={queued:0,running:1,completed:2}[state.simStage];
-  const simText={idle:'Ready to preview. No physical motor movement.',queued:'Sample request queued. Checking simulated conditions…',running:'Sample cycle running. No startup command was sent.',completed:'Sample cycle completed. No real cleaning was performed.',stopped:'Simulation stopped. Real motor state is unknown.',failed:'Sample request rejected: the selected condition is not clear.'}[state.simStage];
-  return `${heading('Cleaning')}<article id="usb-motor-panel" class="panel" hidden>
-    <h2>USB motor</h2><p id="usb-status" role="status"></p>
-    <div class="action-row"><button class="button" data-action="usb-run" disabled>Run one cycle</button>
-    <button class="button danger" data-action="usb-stop">Stop motor</button></div>
-  </article><p id="usb-hint" class="fine">USB controls are available when the local controller is configured.</p><div class="split-layout spaced"><article class="panel"><div class="panel-heading"><h2>Cleaning simulation</h2>${pill('Simulation only','blue')}</div><label>Simulated conditions<select id="scenario" ${['queued','running'].includes(state.simStage)?'disabled':''}><option value="clear">All conditions clear</option><option value="cat">Cat detected</option><option value="unknown">Vision unknown / expired</option><option value="sensor">Sensor unavailable</option><option value="offline">Communication lost</option></select></label><div class="simulation-track">${stages.map((stage,index)=>`<div class="simulation-step ${active!==undefined&&index<=active?'active':''}"><span>${active!==undefined&&index<active?icon('check'):index+1}</span>${stage}</div>`).join('')}</div><p class="simulation-state" role="status">${simText}</p><div class="action-row"><button class="button secondary" data-action="simulate" ${['queued','running'].includes(state.simStage)?'disabled':''}>${icon('clean')}Run simulation</button><button class="text-link" data-action="hazard" ${['queued','running'].includes(state.simStage)?'':'disabled'}>Simulate interruption</button></div></article><article class="panel"><h2>Hardware checks required</h2><div class="checklist"><div>${icon('clock')}Home / end position feedback</div><div>${icon('clock')}Return-to-home behavior</div><div>${icon('clock')}Jam detection and stopping</div><div>${icon('clock')}Physical stop mechanism</div><div>${icon('clock')}Assembled hardware validation</div></div><div class="callout amber">${icon('info')}<p>Confirm the motor has stopped on the device.</p></div></article></div><article class="panel spaced"><div class="panel-heading"><h2>Control activity</h2>${pill('Preview session')}</div>${state.commands.length?state.commands.map(command=>`<div class="command-row">${icon(command.action==='stop'?'stop':'clean')}<div><strong>${escapeHtml(command.title)}</strong><small>${escapeHtml(command.reason)} · ${escapeHtml(command.time)}</small></div>${pill(command.status,command.status==='Rejected'?'red':'neutral')}</div>`).join(''):empty('No control activity','Run a simulation to see it here.')}</article>`;
+  return `${heading('Cleaning','Press the button to run one motor cycle and show the prototype tilting the tray.')}
+  <div class="split-layout">
+    <article id="motor-panel" class="panel motor-panel">
+      <div class="panel-heading"><h2>Motor control</h2><span id="motor-pill" class="pill neutral">Checking…</span></div>
+      <p id="usb-status" class="motor-status" role="status" aria-live="polite"></p>
+      <div class="motor-actions">
+        <button class="button motor-run" data-action="usb-run" disabled>${icon('clean')}Run motor</button>
+        <button class="button danger" data-action="usb-stop" disabled>${icon('stop')}Stop</button>
+      </div>
+      <div id="remote-hint" class="callout amber" hidden>${icon('lock')}<p>The motor is plugged into the PawLog PC by USB, so these buttons only work on that PC at <strong>http://127.0.0.1:8080/#cleaning</strong>.</p></div>
+      <div class="callout">${icon('info')}<p>One press = tilt, pause, then return. Keep hands clear of the tray and press <strong>Stop</strong> at any time.</p></div>
+    </article>
+    <article class="panel"><h2>Arduino messages</h2><ul id="motor-log" class="motor-log"></ul></article>
+  </div>`;
 }
 function notifications() {
   const records = visionVisits.filter(event=>event.wasteDetected).slice(0,10);
@@ -492,15 +510,6 @@ function openCatForm(identifier='') {
   form.elements.id.value=identifier;
   if(cat){form.elements.name.value=cat.name;form.elements.age.value=cat.age;form.elements.breed.value=cat.breed;}
   $('#cat-dialog').showModal();
-}
-function addCommand(title,reason,status,action='simulation') {
-  state.commands.unshift({title,reason,status,action,time:new Date().toLocaleTimeString('en-MY',{hour:'numeric',minute:'2-digit'})});
-}
-function finishSimulation(stage) {
-  clearTimeout(state.simTimer);state.simStage=stage;
-  const command=state.commands.find(item=>item.status==='Running'||item.status==='Queued');
-  if(command)command.status=stage==='completed'?'Completed':'Stopped';
-  if(currentRoute().page==='cleaning')render();
 }
 document.addEventListener('click',event=>{
   if(event.target.closest('.skip-link')){event.preventDefault();$('#main').focus();return;}
@@ -573,21 +582,6 @@ document.addEventListener('click',event=>{
       state.analysisTimer=setTimeout(()=>{item.status='Review image';if(currentRoute().page==='detail')render();toast('Sample observation displayed. No cloud AI request was made.');},1200);
     }
     if(action==='finish-analysis'){const item=state.events.find(record=>record.id===button.dataset.id);item.status='Review image';render();}
-    if(action==='stop'||action==='hazard'){
-      finishSimulation('stopped');
-      addCommand(action==='hazard'?'Sample interruption':'Stop button preview','No device connected; physical motor state unknown','Not sent','stop');
-      if(currentRoute().page==='cleaning')render();
-      toast('Simulation stopped. No hardware stop was sent; no motor is connected.');
-    }
-    if(action==='simulate'&&!['running','queued'].includes(state.simStage)){
-      const scenario=$('#scenario').value;
-      if(scenario!=='clear'){
-        state.simStage='failed';addCommand('Sample clean request',`${$('#scenario').selectedOptions[0].textContent} — start blocked`,'Rejected');render();
-      }else{
-        state.simStage='queued';addCommand('Sample cleaning cycle','UI simulation only — no physical motor movement','Queued');render();
-        state.simTimer=setTimeout(()=>{state.simStage='running';state.commands[0].status='Running';if(currentRoute().page==='cleaning')render();state.simTimer=setTimeout(()=>finishSimulation('completed'),2400);},900);
-      }
-    }
     if(action==='reset-settings'){
       state.settings=defaultSettings();
       state.cameraError='';

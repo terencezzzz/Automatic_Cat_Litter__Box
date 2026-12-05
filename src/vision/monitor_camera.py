@@ -193,7 +193,7 @@ def monitor(source, confidence=.35, *, cleaning=None, automatic=False, timed_mot
                 print(f"Cat not detected | Clear window: {captured_at - visit.clear_since:.1f}s", flush=True)
             confirm_next_frame = ready
         except Exception as error:
-            if timed_motor and timed_motor.running:
+            if timed_motor and timed_motor.running and not timed_motor.manual:
                 timed_motor.blocked = True
                 try:
                     timed_motor.stop()
