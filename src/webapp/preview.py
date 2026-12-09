@@ -21,6 +21,7 @@ IDENTITIES = VISITS / '.pawlog-identities.json'
 CAT_ID = re.compile(r'[A-Za-z0-9-]{1,64}')
 PHOTO = re.compile(r'data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}|/static/assets/[a-z0-9-]+\.(jpg|png)')
 identity_lock = Lock()
+LOCAL_HOSTS = ('127.0.0.1', 'localhost', '[::1]')
 
 
 def load_identities():
@@ -97,9 +98,12 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         self.wfile.write(data)
 
     def local_origin(self):
-        host = f'127.0.0.1:{self.server.server_port}'
-        if self.headers.get('Host') != host or self.headers.get('Origin') != f'http://{host}':
-            self.send_json({'error': 'Open PawLog at its local 127.0.0.1 address.'}, 403)
+        # Any loopback name is fine (127.0.0.1, localhost, [::1]); the exact
+        # Host + Origin match still blocks other websites and DNS rebinding.
+        port = self.server.server_port
+        host = self.headers.get('Host', '')
+        if host not in {f'{name}:{port}' for name in LOCAL_HOSTS} or self.headers.get('Origin') != f'http://{host}':
+            self.send_json({'error': f'Open PawLog on this PC at http://127.0.0.1:{port} or http://localhost:{port}.'}, 403)
             return False
         return True
 

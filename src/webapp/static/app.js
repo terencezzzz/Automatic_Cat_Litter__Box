@@ -129,7 +129,9 @@ async function loadCats() {
 
 let device = {};
 let motorRequestPending = false;
-const localDashboard = location.protocol === 'http:' && location.hostname === '127.0.0.1';
+// The local PawLog server answers on any loopback name (127.0.0.1, localhost, [::1]).
+// The hosted site is HTTPS, so it never shows the USB motor buttons.
+const localDashboard = location.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
 
 const motorTone = {Ready:'', Running:'blue', Starting:'blue', Blocked:'amber', Fault:'red', Disconnected:'amber'};
 function updateDevice() {
@@ -706,7 +708,7 @@ function cleaning() {
         <button class="button motor-run" data-action="usb-run" disabled>${icon('clean')}Run motor</button>
         <button class="button danger" data-action="usb-stop" disabled>${icon('stop')}Stop</button>
       </div>
-      <div id="remote-hint" class="callout amber" hidden>${icon('lock')}<p>The motor is plugged into the PawLog PC by USB, so these buttons only work on that PC at <strong>http://127.0.0.1:8080/#cleaning</strong>.</p></div>
+      <div id="remote-hint" class="callout amber" hidden>${icon('lock')}<p>The motor is plugged into the PawLog PC by USB, so these buttons only work on that PC at <strong>http://127.0.0.1:8080/#cleaning</strong> (or <strong>http://localhost:8080/#cleaning</strong>).</p></div>
       <div class="callout">${icon('info')}<p>One press = tilt, pause, then return. Keep hands clear of the tray and press <strong>Stop</strong> at any time.</p></div>
     </article>
     <article class="panel"><h2>Arduino messages</h2><ul id="motor-log" class="motor-log"></ul></article>
