@@ -8,7 +8,7 @@ const asset = name => `/static/assets/${name}`;
 const photo = asset('demo-litter-box.png');
 const pill = (label, type = 'neutral', symbol = '') => `<span class="pill ${type}">${symbol ? icon(symbol) : ''}${escapeHtml(label)}</span>`;
 const arrowLink = (label, href) => `<a class="text-link" href="${href}">${escapeHtml(label)}${icon('arrow')}</a>`;
-const names = {overview:'Overview',camera:'Camera',history:'History',detail:'Observation',cleaning:'Cleaning',cats:'My Cats',notifications:'Notifications',settings:'Settings'};
+const names = {overview:'Overview',camera:'Camera',history:'History',detail:'Observation',cleaning:'Cleaning',cats:'My Cats',cat:'Cat health',notifications:'Notifications',settings:'Settings'};
 const defaultCameraIp = 'pawlog-cam.local';
 const cameraIpStorageKey = 'pawlog.cameraIp';
 const streamStorageKey = 'pawlog.streamOverride';
@@ -48,39 +48,110 @@ const state = {
     {id:'sample-4',time:'7:21 AM',date:'2026-11-08',kind:'Box visit',catId:'',status:'Failed'},
     {id:'sample-5',time:'5:03 PM',date:'2026-11-07',kind:'Box visit',catId:'mochi',status:'Review image'},
   ],
-  filters:defaultFilters(), sortAscending:false, selectedRecordId:'',
+  filters:defaultFilters(), sortAscending:false, selectedRecordId:'', overviewCat:'all',
   cameraStream:null, cameraError:'',
-  analysisTimer:null, simTimer:null, simStage:'idle', commands:[],
+  analysisTimer:null,
   settings:{...defaultSettings(),cameraIp:loadCameraIp(),streamOverride:loadStreamOverride()},
 };
-const identityKey = 'pawlog-cat-identities-v1';
-let assignments = {};
-try {
-  const saved = JSON.parse(localStorage.getItem(identityKey) || 'null');
-  if (Array.isArray(saved?.cats) && saved.assignments) {
-    state.cats = saved.cats;
-    assignments = saved.assignments;
-  }
-} catch {}
+// Cat profiles and visit assignments are saved by PawLog (D1 on the hosted site, a JSON file on the local PC).
+const identityKey = 'pawlog-cat-identities-v1';  // Old browser-only storage, migrated once.
+const savedCatIds = new Set();
 
-function saveIdentity(cats, nextAssignments) {
-  localStorage.setItem(identityKey, JSON.stringify({cats, assignments:nextAssignments}));
-  state.cats = cats;
-  assignments = nextAssignments;
+async function putJson(path, body) {
+  const response = await fetch(path, {method:'PUT', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(body), signal:AbortSignal.timeout(8000)});
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || 'Request failed');
+  return result;
+}
+
+// Keeps cat photos small enough for the database.
+async function shrinkPhoto(source, size = 256) {
+  if (!source || !source.startsWith('data:')) return source || '';
+  const image = new Image();
+  image.src = source;
+  await image.decode();
+  const scale = Math.min(1, size / Math.max(image.naturalWidth, image.naturalHeight));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+  canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+  canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', .85);
+}
+
+async function saveCat(cat) {
+  const photo = await shrinkPhoto(cat.photo);
+  await putJson('/api/cats/' + encodeURIComponent(cat.id), {name:cat.name, age:cat.age, breed:cat.breed || '', photo});
+  savedCatIds.add(cat.id);
+  const saved = {...cat, photo, sample:false};
+  state.cats = state.cats.some(item => item.id === cat.id)
+    ? state.cats.map(item => item.id === cat.id ? saved : item) : [...state.cats, saved];
+  return saved;
+}
+
+async function assignVisit(record, catId) {
+  const cat = catById(catId);
+  if (cat && !savedCatIds.has(cat.id)) await saveCat(cat);
+  await putJson(`/api/vision-visits/${encodeURIComponent(record.id)}/cat`, {catId});
+  record.catId = catId;
+  applyHealth();
+}
+
+async function migrateBrowserIdentities() {
+  let saved;
+  try { saved = JSON.parse(localStorage.getItem(identityKey) || 'null'); } catch { return false; }
+  if (!Array.isArray(saved?.cats) || !saved.cats.length) return false;
+  for (const cat of saved.cats) {
+    try { await saveCat(cat); } catch {}
+  }
+  for (const [visit, catId] of Object.entries(saved.assignments || {})) {
+    if (!catId || !savedCatIds.has(catId)) continue;
+    try { await putJson(`/api/vision-visits/${encodeURIComponent(visit)}/cat`, {catId}); } catch {}
+  }
+  try { localStorage.removeItem(identityKey); } catch {}
+  return true;
+}
+
+async function loadCats() {
+  try {
+    const response = await fetch('/api/cats', {cache:'no-store', signal:AbortSignal.timeout(4000)});
+    if (!response.ok) throw new Error('Cat request failed');
+    const cats = await response.json();
+    savedCatIds.clear();
+    cats.forEach(cat => savedCatIds.add(cat.id));
+    state.cats = cats;
+    render();
+  } catch {
+    toast('Could not load cat profiles. Showing sample cats.');
+  }
 }
 
 let device = {};
 let motorRequestPending = false;
-const localDashboard = location.protocol === 'http:' && location.hostname === '127.0.0.1';
+// The local PawLog server answers on any loopback name (127.0.0.1, localhost, [::1]).
+// The hosted site is HTTPS, so it never shows the USB motor buttons.
+const localDashboard = location.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
 
+const motorTone = {Ready:'', Running:'blue', Starting:'blue', Blocked:'amber', Fault:'red', Disconnected:'amber'};
 function updateDevice() {
-  const panel = $('#usb-motor-panel');
+  const panel = $('#motor-panel');
   if (panel) {
-    panel.hidden = !device.motor;
-    $('#usb-hint').hidden = !!device.motor;
-    const status = [device.motor,device.result].filter(Boolean).join(' · ');
+    const connected = !!device.motor && device.motor !== 'Disconnected';
+    const label = device.motor || (localDashboard ? 'Not started' : 'Local PC only');
+    const pillElement = $('#motor-pill');
+    pillElement.className = 'pill ' + (motorTone[device.motor] ?? 'neutral');
+    pillElement.textContent = label;
+    const status = device.result || (localDashboard
+      ? 'Start PawLog with --demo-motor COM3 (your Arduino port) to enable the button.'
+      : 'Open PawLog on the PC that is connected to the Arduino.');
     if ($('#usb-status').textContent !== status) $('#usb-status').textContent = status;
     $('[data-action="usb-run"]').disabled = !device.canRun || motorRequestPending;
+    $('[data-action="usb-stop"]').disabled = !connected;
+    $('#remote-hint').hidden = localDashboard;
+    const log = $('#motor-log');
+    const lines = Array.isArray(device.log) ? device.log : [];
+    const html = lines.length ? lines.map(line => `<li>${escapeHtml(line)}</li>`).join('') : '<li class="fine">No motor messages yet.</li>';
+    if (log.innerHTML !== html) log.innerHTML = html;
   }
   const banner = $('#device-banner');
   if (banner) banner.textContent = device.motor ? 'USB · ' + device.motor : localDashboard ? 'Local PawLog' : 'PawLog history';
@@ -101,7 +172,7 @@ async function refreshDevice() {
 
 async function requestMotor(action) {
   const run = action === 'run';
-  if (run && (!device.canRun || motorRequestPending || !confirm('Run one cleaning cycle? Keep the tray in view.'))) return;
+  if (run && (!device.canRun || motorRequestPending)) return;
   if (run) motorRequestPending = true;
   updateDevice();
   try {
@@ -133,18 +204,24 @@ function toast(message) {
   toast.timer = setTimeout(() => { element.hidden = true; }, 5000);
 }
 function overview() {
-  const visits = visionVisits.slice(0,5);
+  const choices = [{id:'all', name:'All cats'}, ...healthCats()];
+  if (!choices.some(choice => choice.id === state.overviewCat)) state.overviewCat = 'all';
+  const selected = state.overviewCat;
+  const visits = visitsFor(selected).slice(0,5);
   const latest = visits[0];
   return `${heading('Overview', '', viewPhotosButton())}
+  <div class="segmented overview-cats" role="group" aria-label="Show overview for">${choices.map(choice =>
+    `<button type="button" data-action="overview-cat" data-id="${escapeHtml(choice.id)}" aria-pressed="${choice.id === selected}">${escapeHtml(choice.name)}</button>`).join('')}</div>
   <div class="dashboard-grid">
     <div class="stack">
+      ${healthCard(selected)}
       <article class="panel snapshot-panel">
         <div class="panel-heading"><h2>Latest visit</h2>${arrowLink('Open camera','#camera')}</div>
         ${latest ? `<div class="snapshot"><img src="${visitImage(latest,'cat.jpg')}" alt="Cat during the latest visit"></div>
         <div class="snapshot-meta"><span>${latest.date} · ${latest.time}</span><span>${escapeHtml(catName(latest.catId))}</span></div>
-        <div class="snapshot-result">${latest.status ? `<p>${latest.status}</p>` : ''}${arrowLink('Open full record','#detail/' + latest.id)}</div>` : '<p class="fine">Waiting for a camera visit.</p>'}
+        <div class="snapshot-result">${latest.status ? `<p>${levelPill(latest) || latest.status}</p>` : ''}${arrowLink('Open full record','#detail/' + latest.id)}</div>` : '<p class="fine">Waiting for a camera visit.</p>'}
       </article>
-      <article class="panel"><div class="panel-heading"><h2>Recent visits</h2>${arrowLink('History','#history')}</div>${visits.map(event=>`<a class="visit-row" href="#detail/${event.id}">${catAvatar(catById(event.catId))}<div><strong>${escapeHtml(catName(event.catId))}</strong>${event.status ? `<small>${event.status}</small>` : ''}</div><time>${event.date} · ${event.time}</time>${icon('chevron')}</a>`).join('')}</article>
+      <article class="panel"><div class="panel-heading"><h2>Recent visits</h2>${arrowLink('History','#history')}</div>${visits.map(event=>`<a class="visit-row" href="#detail/${event.id}">${catAvatar(catById(event.catId))}<div><strong>${escapeHtml(catName(event.catId))}</strong>${event.status ? `<small>${escapeHtml(event.status)}</small>` : ''}</div><time>${event.date} · ${event.time}</time>${icon('chevron')}</a>`).join('')}</article>
     </div>
     <div class="dashboard-side">
       <article class="panel status-panel"><div class="panel-heading"><h2>Device status</h2></div><dl class="status-list"><div class="status-row">${icon('camera')}<dt>Camera</dt><dd>${state.cameraError ? pill('Connection failed','amber') : pill('Open Camera to view')}</dd></div><div class="status-row">${icon('cat')}<dt>Cat presence</dt><dd><span id="overview-cat" class="pill">Unknown</span></dd></div><div class="status-row">${icon('clean')}<dt>Motor</dt><dd><span id="overview-motor" class="pill">Local USB required</span></dd></div></dl>${arrowLink('Check device connection','#settings')}</article>
@@ -231,19 +308,21 @@ async function refreshVisionVisits() {
     visionVisits = records.map(record => {
       const captured = new Date(record.capturedAt);
       return {
-        id:record.id, real:true, catId:assignments[record.id] || '', kind:'Box visit',
+        id:record.id, real:true, catId:record.catId || '', kind:'Box visit',
         date:captured.toLocaleDateString('sv-SE',{timeZone:'Asia/Kuala_Lumpur'}),
         time:captured.toLocaleTimeString('en-US',{timeZone:'Asia/Kuala_Lumpur',hour:'numeric',minute:'2-digit'}),
         timestamp:captured.getTime(),
         observation:record.observation, analysisStatus:record.analysisStatus, wasteDetected:record.wasteDetected,
+        presenceSeconds:typeof record.presenceSeconds === 'number' ? record.presenceSeconds : null,
         status:record.wasteDetected?'Waste detected':'',
       };
     });
+    applyHealth();
     visitStatus = visionVisits.length ? '' : 'Waiting for the first completed camera visit.';
     if (currentRoute().page === 'history') {
       $('#vision-status').textContent = visitStatus;
       if (previous !== JSON.stringify(visionVisits)) refreshHistory();
-    } else if (['detail','overview','cats','notifications'].includes(currentRoute().page) &&
+    } else if (['detail','overview','cats','cat','notifications'].includes(currentRoute().page) &&
         previous !== JSON.stringify(visionVisits) && !document.activeElement?.closest('#visit-assignment')) {
       render();
     }
@@ -254,6 +333,198 @@ async function refreshVisionVisits() {
 }
 
 const visitImage = (event, file) => `/visit-image/${encodeURIComponent(event.id)}/${file}`;
+
+/* ---------- Health monitor ---------- */
+const DAY = 86_400_000;
+const VET_AFTER = 3;           // Unusual results in a row (same cat) before PawLog suggests a vet.
+const BASELINE_DAYS = 14;      // Days used to learn a cat's usual habits.
+const MIN_BASELINE_DAYS = 3;   // Need at least this much history before comparing.
+const dayKey = time => new Date(time).toLocaleDateString('sv-SE',{timeZone:'Asia/Kuala_Lumpur'});
+const shortDay = time => new Date(time).toLocaleDateString('en-US',{timeZone:'Asia/Kuala_Lumpur',month:'short',day:'numeric'});
+const seconds = value => value >= 90 ? `${Math.round(value / 6) / 10} min` : `${Math.round(value)} s`;
+
+// One simple word for each AI result.
+function resultOf(observation) {
+  if (!observation) return '';
+  if (observation.blood === 'possible_red' || observation.blood === 'possible_tarry') return 'blood';
+  return {typical:'normal',atypical:'unusual',unclear:'unclear'}[observation.appearance] || 'unclear';
+}
+
+// Health level for each visit, using the cat's earlier results:
+// one unusual result = "watch"; VET_AFTER in a row = "vet"; possible blood is always "urgent".
+function applyHealth() {
+  const groups = new Map();
+  for (const visit of [...visionVisits].sort((a,b) => a.timestamp - b.timestamp)) {
+    const key = visit.catId || '';
+    const streak = groups.get(key) || 0;
+    const result = resultOf(visit.observation);
+    let next = streak;
+    if (result === 'unusual' || result === 'blood') next = streak + 1;
+    else if (result === 'normal') next = 0;
+    groups.set(key, next);
+    visit.result = result;
+    visit.streak = result === 'unusual' || result === 'blood' ? next : 0;
+    visit.level = result === 'blood' ? 'urgent' : result === 'unusual' ? (next >= VET_AFTER ? 'vet' : 'watch')
+      : result === 'normal' ? 'ok' : result === 'unclear' ? 'unclear' : visit.wasteDetected ? 'pending' : '';
+    visit.status = visit.wasteDetected ? levelInfo[visit.level]?.label || 'Waste detected' : '';
+  }
+}
+
+// Three health levels for each poop photo:
+//   Looks healthy   = brown poop that holds its shape.
+//   Looks unusual   = loose, hard or odd-colored poop (fewer than VET_AFTER times in a row).
+//   Looks unhealthy = possible blood, or VET_AFTER unusual results in a row.
+// "Hard to tell" (blurry or covered photo) is not a level and does not change the streak.
+const levelInfo = {
+  ok:{label:'Looks healthy',tone:'green'},
+  watch:{label:'Looks unusual',tone:'amber'},
+  vet:{label:'Looks unhealthy',tone:'red',why:'unusual again'},
+  urgent:{label:'Looks unhealthy',tone:'red',why:'possible blood'},
+  unclear:{label:'Hard to tell',tone:'neutral'},
+  pending:{label:'Waiting for AI',tone:'blue'},
+};
+const levelText = level => levelInfo[level] ? levelInfo[level].label + (levelInfo[level].why ? ' · ' + levelInfo[level].why : '') : '';
+const levelPill = visit => levelInfo[visit.level] ? pill(levelInfo[visit.level].label, levelInfo[visit.level].tone) : '';
+
+const visitsFor = catId => catId === 'all' ? visionVisits : visionVisits.filter(visit => (visit.catId || '') === catId);
+
+// Health summary time range: 'all', '30' or '7' days. Remembered in this browser.
+const healthRanges = [['all','All'],['30','Last 30 days'],['7','Last 7 days']];
+let healthRange = '7';
+try { if (healthRanges.some(([value]) => value === localStorage.getItem('pawlog.healthRange'))) healthRange = localStorage.getItem('pawlog.healthRange'); } catch {}
+const inRange = (visit, range, now = Date.now()) => range === 'all' || visit.timestamp > now - Number(range) * DAY;
+
+function healthSummary(catId, range = '7', now = Date.now()) {
+  const recent = visitsFor(catId).filter(visit => inRange(visit, range, now));
+  const count = (...levels) => recent.filter(visit => levels.includes(visit.level)).length;
+  return {visits:recent.length, healthy:count('ok'), unusual:count('watch'), unhealthy:count('vet', 'urgent'),
+    unclear:count('unclear'), pending:count('pending')};
+}
+
+// Compares the last 24 hours with the cat's usual day (previous BASELINE_DAYS days).
+function catBaseline(catId, now = Date.now()) {
+  const visits = visitsFor(catId);
+  const windowEnd = now - DAY;
+  const earlier = visits.filter(visit => visit.timestamp <= windowEnd && visit.timestamp > windowEnd - BASELINE_DAYS * DAY);
+  const first = Math.min(...visits.map(visit => visit.timestamp));
+  const days = Math.min(BASELINE_DAYS, Math.floor((windowEnd - first) / DAY));
+  const last = visits.filter(visit => visit.timestamp > windowEnd);
+  const averageTime = list => {
+    const times = list.map(visit => visit.presenceSeconds).filter(value => typeof value === 'number');
+    return times.length ? times.reduce((sum, value) => sum + value, 0) / times.length : null;
+  };
+  const result = {learning:!Number.isFinite(first) || days < MIN_BASELINE_DAYS, daysLearned:Math.max(0, days || 0),
+    perDay:days > 0 ? earlier.length / days : 0, today:last.length,
+    usualTime:averageTime(earlier), todayTime:averageTime(last), alerts:[]};
+  if (result.learning) return result;
+  if (result.perDay >= 1 && result.today === 0) {
+    result.alerts.push({tone:'red', title:'No visits in the last 24 hours',
+      text:`Usually about ${result.perDay.toFixed(1)} visits a day. Make sure your cat can reach the box. A cat that cannot pee needs a vet today.`});
+  } else if (result.today >= Math.max(2 * result.perDay, result.perDay + 2)) {
+    result.alerts.push({tone:'amber', title:'Many more visits than usual',
+      text:`${result.today} visits in the last 24 hours, usually about ${result.perDay.toFixed(1)}. Frequent trips can mean a bladder or tummy problem.`});
+  }
+  if (result.usualTime && result.todayTime && result.todayTime >= Math.max(1.5 * result.usualTime, result.usualTime + 20)) {
+    result.alerts.push({tone:'amber', title:'Longer visits than usual',
+      text:`About ${seconds(result.todayTime)} per visit today, usually ${seconds(result.usualTime)}. Straining can be a sign of constipation or a urinary problem.`});
+  }
+  return result;
+}
+
+const healthCats = () => {
+  const cats = state.cats.map(cat => ({id:cat.id, name:cat.name}));
+  if (visionVisits.some(visit => !visit.catId)) cats.push({id:'', name:'Unassigned'});
+  return cats;
+};
+
+function baselineBlock(catId, name) {
+  const base = catBaseline(catId);
+  if (base.learning) {
+    return `<p class="fine baseline-line">${escapeHtml(name)}: learning usual habits (${base.daysLearned} of ${MIN_BASELINE_DAYS} days so far).</p>`;
+  }
+  const usual = `${base.perDay.toFixed(1)} visits/day${base.usualTime ? ` · ${seconds(base.usualTime)} each` : ''}`;
+  const today = `${base.today} visits${base.todayTime ? ` · ${seconds(base.todayTime)} each` : ''}`;
+  return `<dl class="baseline-grid"><div><dt>${escapeHtml(name)} usually</dt><dd>${usual}</dd></div><div><dt>Last 24 hours</dt><dd>${today}</dd></div></dl>
+    ${base.alerts.map(alert => `<div class="callout ${alert.tone} spaced-small">${icon('info')}<p><strong>${escapeHtml(alert.title)}</strong><br>${escapeHtml(alert.text)}</p></div>`).join('')}
+    ${base.alerts.length ? '' : `<p class="fine baseline-line">${icon('check')}Visits look like ${escapeHtml(name)}’s usual pattern.</p>`}`;
+}
+
+function healthCard(catId, showTrends = true) {
+  const summary = healthSummary(catId, healthRange);
+  const rangeLabel = healthRanges.find(([value]) => value === healthRange)[1];
+  const name = catId === 'all' ? 'All cats' : catName(catId);
+  const tiles = [['Healthy', summary.healthy, 'green'], ['Unusual', summary.unusual, summary.unusual ? 'amber' : 'neutral'],
+    ['Unhealthy', summary.unhealthy, summary.unhealthy ? 'red' : 'neutral']];
+  const cats = catId === 'all' ? healthCats() : [{id:catId, name}];
+  const worst = visitsFor(catId).filter(visit => ['urgent','vet'].includes(visit.level) && inRange(visit, healthRange))[0];
+  return `<article class="panel health-card"><div class="panel-heading"><h2>Health summary</h2>${catId !== 'all' && showTrends ? arrowLink('30-day trends', '#cat/' + (catId ? encodeURIComponent(catId) : 'unassigned')) : ''}</div>
+    <div class="segmented health-range" role="group" aria-label="Health summary time range">${healthRanges.map(([value, label]) =>
+      `<button type="button" data-action="health-range" data-range="${value}" aria-pressed="${value === healthRange}">${label}</button>`).join('')}</div>
+    <p class="fine no-margin">${escapeHtml(name)} · ${healthRange === 'all' ? 'all time' : rangeLabel.toLowerCase()} · ${summary.visits} ${summary.visits === 1 ? 'visit' : 'visits'}</p>
+    <div class="health-tiles">${tiles.map(([label, value, tone]) => `<div class="health-tile ${tone}"><strong>${value}</strong><span>${label}</span></div>`).join('')}</div>
+    ${summary.unclear ? `<p class="fine no-margin">${summary.unclear} hard to tell (photo not clear enough to rate).</p>` : ''}
+    ${summary.pending ? `<p class="fine no-margin">${summary.pending} waiting for the AI.</p>` : ''}
+    ${worst ? `<div class="callout red spaced-small">${icon('info')}<p><strong>${escapeHtml(levelText(worst.level))}</strong><br>${escapeHtml(catName(worst.catId))} · ${worst.date} ${worst.time}. ${arrowLink('Open record', '#detail/' + worst.id)}</p></div>` : ''}
+    <h3 class="health-subheading">Usual habits</h3>
+    ${cats.length ? cats.map(cat => baselineBlock(cat.id, cat.name)).join('') : '<p class="fine">Assign visits to a cat to learn its habits.</p>'}
+  </article>`;
+}
+
+// Single-series bar chart for 30 days. Native <title> gives a hover tooltip on each bar.
+function barChart(title, days, valueOf, format, tone = 'green') {
+  const values = days.map(valueOf);
+  const known = values.filter(value => value !== null);
+  const max = Math.max(1, ...known);
+  const width = 600, height = 150, left = 34, bottom = 22, top = 10;
+  const slot = (width - left) / days.length, bar = Math.max(4, slot - 4);
+  const y = value => top + (height - top - bottom) * (1 - value / max);
+  const bars = days.map((day, index) => {
+    const value = values[index];
+    const x = left + index * slot + (slot - bar) / 2;
+    const tip = `<title>${day.label}: ${value === null ? 'no data' : format(value)}</title>`;
+    if (!value) return `<g><rect class="chart-hit" x="${x - 2}" y="${top}" width="${bar + 4}" height="${height - top - bottom}">${tip}</rect></g>`;
+    const top_ = y(value), base = height - bottom, r = Math.min(4, bar / 2, base - top_);
+    return `<g><rect class="chart-hit" x="${x - 2}" y="${top}" width="${bar + 4}" height="${height - top - bottom}">${tip}</rect>
+      <path class="chart-bar ${tone}" d="M${x},${base}V${top_ + r}Q${x},${top_} ${x + r},${top_}H${x + bar - r}Q${x + bar},${top_} ${x + bar},${top_ + r}V${base}Z">${tip}</path></g>`;
+  }).join('');
+  const rows = days.map((day, index) => `<tr><td>${day.label}</td><td>${values[index] === null ? '–' : format(values[index])}</td></tr>`).join('');
+  return `<figure class="trend-chart"><figcaption><strong>${title}</strong><span>${known.length ? 'Max ' + format(Math.max(...known)) : 'No data yet'}</span></figcaption>
+    <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${title}, last 30 days">
+      <line class="chart-grid" x1="${left}" x2="${width}" y1="${y(max)}" y2="${y(max)}"/><text class="chart-axis" x="${left - 6}" y="${y(max) + 4}" text-anchor="end">${format(max)}</text>
+      <line class="chart-base" x1="${left}" x2="${width}" y1="${height - bottom}" y2="${height - bottom}"/><text class="chart-axis" x="${left - 6}" y="${height - bottom + 4}" text-anchor="end">0</text>
+      ${bars}
+      <text class="chart-axis" x="${left}" y="${height - 4}">${days[0].label}</text><text class="chart-axis" x="${width}" y="${height - 4}" text-anchor="end">${days.at(-1).label}</text>
+    </svg>
+    <details class="chart-table"><summary>Show as table</summary><table><thead><tr><th>Day</th><th>${title}</th></tr></thead><tbody>${rows}</tbody></table></details></figure>`;
+}
+
+function catTrends(catId) {
+  const now = Date.now();
+  const visits = visitsFor(catId);
+  const days = Array.from({length:30}, (_, index) => {
+    const time = now - (29 - index) * DAY;
+    const key = dayKey(time);
+    const list = visits.filter(visit => visit.date === key);
+    const times = list.map(visit => visit.presenceSeconds).filter(value => typeof value === 'number');
+    return {label:shortDay(time), visits:list.length,
+      time:times.length ? times.reduce((sum, value) => sum + value, 0) / times.length : null,
+      unusual:list.filter(visit => visit.result === 'unusual' || visit.result === 'blood').length};
+  });
+  return `<article class="panel"><div class="panel-heading"><h2>Last 30 days</h2></div><div class="trend-grid">
+    ${barChart('Visits per day', days, day => day.visits, value => String(Math.round(value)))}
+    ${barChart('Average visit time', days, day => day.time, seconds)}
+    ${barChart('Unusual or unhealthy poop', days, day => day.unusual, value => String(Math.round(value)), 'amber')}
+  </div><p class="fine no-margin">Hover a bar for the exact value. Days without a visit time were recorded before PawLog measured visit length.</p></article>`;
+}
+
+function catPage(identifier) {
+  const catId = identifier === 'unassigned' ? '' : decodeURIComponent(identifier);
+  const cat = catById(catId);
+  if (catId && !cat) return `${heading('Cat not found')}${arrowLink('Back to My Cats','#cats')}`;
+  const name = cat ? cat.name : 'Unassigned visits';
+  return `${arrowLink('Back to My Cats','#cats')}${heading(escapeHtml(name) + ' · Health', 'Visits, visit time and poop results from PawLog')}
+    <div class="split-layout"><div class="stack">${catTrends(catId)}</div><div class="stack">${healthCard(catId, false)}</div></div>`;
+}
 
 function matchingHistoryEvents() {
   const {date, cat, query} = state.filters;
@@ -294,7 +565,7 @@ function historyResults() {
         return `<tr class="${active ? 'selected-record' : ''}" data-history-row="${event.id}">
           <td><button class="record-time history-record" type="button" data-action="history-record" data-id="${event.id}" aria-pressed="${active}"><img src="${visitImage(event,'cat.jpg')}" alt="" width="65" height="46"><span><strong>${event.time}</strong><small>${event.date}</small></span></button></td>
           <td>${escapeHtml(catName(event.catId))}</td><td class="type-column">${event.kind}</td>
-          <td>${event.status ? pill(event.status, 'amber') : ''}</td>
+          <td>${event.status ? (levelPill(event) || pill(event.status, 'amber')) : ''}</td>
         </tr>`;
       }).join('')}</tbody></table>` : empty('No records found', visionVisits.length ? 'Try another search or filter.' : 'Completed camera visits will appear here automatically.')}
     </section>
@@ -311,7 +582,8 @@ function historyRecordDetails(event) {
     <dl class="status-list">
       <div class="status-row"><dt>Captured</dt><dd>${event.date} · ${event.time}</dd></div>
       <div class="status-row"><dt>Event</dt><dd>${event.kind}</dd></div>
-      ${event.status ? `<div class="status-row"><dt>Observation</dt><dd>${event.status}</dd></div>` : ''}
+      ${event.status ? `<div class="status-row"><dt>Observation</dt><dd>${levelPill(event) || escapeHtml(event.status)}</dd></div>` : ''}
+      ${typeof event.presenceSeconds === 'number' ? `<div class="status-row"><dt>Time in box</dt><dd>${seconds(event.presenceSeconds)}</dd></div>` : ''}
     </dl>
     ${arrowLink('Open full record', '#detail/' + event.id)}`;
 }
@@ -338,39 +610,56 @@ function visitPhotos(event) {
   const selected=event.coverFrame;
   return `<article class="panel visit-photo-panel"><div class="panel-heading"><h2>Visit photos</h2>${pill('3 sample frames','blue')}</div><ol class="selection-flow"><li>Collect visit photos</li><li>AI suggests a cover</li><li>You confirm the cat</li></ol><div class="cover-preview"><div class="selected-cat-photo frame-${selected}"><img src="${escapeHtml(event.visitPhoto)}" alt="Selected sample cat photo, ${frames[selected].toLowerCase()}"><span class="sample-label">Demo image</span></div><div class="cover-explanation"><span>${pill(event.selecting?'Choosing…':event.manualCover?'Your cover choice':'Suggested cover · Demo',event.manualCover?'blue':'green')}</span><h3>${event.selecting?'Choosing a sample frame…':`Frame 0${selected+1} · ${frames[selected]}`}</h3> ${!event.selecting && selected===1?'<p>Full body and markings visible.</p>':''}<button class="button secondary" data-action="pick-cover" data-id="${event.id}" ${event.selecting?'disabled aria-busy="true"':''}>${icon('clean')}${event.selecting?'Selecting…':'Preview AI pick'}</button><p class="fine">Confirm the cat under Cat assignment.</p></div></div><div class="visit-filmstrip" aria-label="All cat photos from this sample visit">${frames.map((label,index)=>`<button class="visit-frame" data-action="choose-cover" data-id="${event.id}" data-frame="${index}" aria-pressed="${selected===index}" aria-label="Use frame 0${index+1}: ${label}" ${event.selecting?'disabled':''}><span class="frame-image frame-${index}"><img src="${escapeHtml(event.visitPhoto)}" alt=""></span><span><strong>Frame 0${index+1}</strong><small>${label}${selected===index?' · Cover':''}</small></span></button>`).join('')}</div><p class="fine no-margin spaced">These frames use different crops and effects from one sample photo.</p></article>`;
 }
-function stoolGuidance(observation) {
+// The AI result for one visit, written to be read at a glance.
+function stoolGuidance(observation, event = {}) {
   const {appearance, finding, blood} = observation;
-  const label = {typical:'Looks normal',atypical:'Looks unusual',unclear:'Hard to tell'}[appearance] || 'Hard to tell';
   const possibleBlood = blood === 'possible_red' || blood === 'possible_tarry';
+  const level = event.level || (possibleBlood ? 'urgent' : appearance === 'typical' ? 'ok' : appearance === 'atypical' ? 'watch' : 'unclear');
+  const title = levelInfo[level]?.label || 'Hard to tell';
+  const summary = possibleBlood ? (blood === 'possible_red'
+      ? 'A red area on the poop may be blood. The photo alone cannot confirm it.'
+      : 'A black, tar-like look may mean digested blood. The photo alone cannot confirm it.')
+    : appearance === 'typical' ? 'The poop looks brown and holds its shape.'
+    : appearance === 'atypical' ? ({loose:'The poop looks loose or watery.', hard:'The poop looks like hard, dry pellets.',
+      unusual_color:'The color looks different from normal brown.'}[finding] || 'Something looks different in this photo.')
+    : 'The photo does not show enough detail for a rating.';
   const details = {
     loose:'Check how your cat is eating and acting, and look at the next poop.',
-    hard:'Watch for straining and check whether your cat is eating, drinking and peeing as usual.',
-    unusual_color:'Litter and lighting can change how the poop looks. Check the next fresh poop in good light.',
+    hard:'Watch for straining and check that your cat is eating, drinking and peeing as usual.',
+    unusual_color:'Litter and lighting can change how poop looks. Check the next fresh poop in good light.',
   };
-  let advice = 'Watch for changes in your cat’s poop or behavior.';
-  if (!appearance || appearance === 'unclear') advice = 'Check the next fresh poop in good light.';
-  if (appearance === 'atypical') advice = (details[finding] || 'Compare it with your cat’s usual poop. Check how your cat is eating and acting.')
-    + ' Contact your vet if it keeps happening or your cat vomits, eats less or has less energy.';
-  if (possibleBlood) advice = 'Call your vet soon and show them the photo. Get urgent care if your cat is bleeding heavily, has severe diarrhea, is very weak or keeps vomiting.';
-  const summary = appearance === 'typical' ? 'The poop looks brown and holds its shape.'
-    : appearance === 'atypical' ? ({
-      loose:'The poop looks loose or watery.',
-      hard:'The poop looks like hard pellets.',
-      unusual_color:'The color looks different.',
-    }[finding] || 'Something looks different in this photo.')
-    : 'The photo does not show enough detail for a rating.';
-  const labels = {color:'Color',shape:'Shape',visible_details:'Visible details',limitations:'Image limitations'};
-  return `<div class="callout health-rating spaced ${appearance === 'typical' ? '' : 'amber'}">
-    <p><strong>Health rating · ${label}</strong><br>${escapeHtml(summary)}</p>
-    <dl id="health-rating-details" class="detail-observations" hidden>${Object.entries(labels).map(([field, title])=>
-      `<div><dt>${title}</dt><dd>${escapeHtml(/\b(?:blood|bleeding|bloody|haemorrhage|hemorrhage)\b/i.test(observation[field]) ? 'See the appearance assessment.' : observation[field])}</dd></div>`).join('')}</dl>
-    <button type="button" class="text-link" data-action="toggle-health-details" aria-controls="health-rating-details" aria-expanded="false">Read more</button>
-  </div>
-    ${possibleBlood ? `<div class="callout red"><p><strong>Possible blood</strong><br>${blood === 'possible_red'
-      ? 'A red area on the stool may be blood.'
-      : 'A black, tar-like appearance may indicate digested blood.'} The photo alone cannot confirm it.</p></div>` : ''}
-    <div class="callout spaced"><p><strong>What to do</strong><br>${escapeHtml(advice)}</p></div>
-    ${appearance === 'atypical' ? `<p class="fine spaced"><a href="https://www.vet.cornell.edu/departments-centers-and-institutes/cornell-feline-health-center/health-information/feline-health-topics/diarrhea" target="_blank" rel="noopener noreferrer">Cornell Feline Health Center</a>${finding === 'hard' ? ' · <a href="https://vcahospitals.com/all-pets-hospital/know-your-pet/constipation-in-cats" target="_blank" rel="noopener noreferrer">VCA constipation guidance</a>' : ''}</p>` : ''}`;
+  const name = event.catId ? catName(event.catId) : 'this cat';
+  const streak = event.streak || 1;
+  let advice = 'Nothing to do. Keep an eye out for changes in poop or behavior.';
+  let step = '';
+  if (level === 'unclear') advice = 'Check the next fresh poop yourself in good light.';
+  if (level === 'watch') {
+    step = `Unusual result ${streak} of ${VET_AFTER} in a row for ${name}. One odd poop is common, so PawLog is watching.`;
+    advice = (details[finding] || 'Compare it with your cat’s usual poop.') + ' Contact your vet sooner if your cat vomits, eats less or has less energy.';
+  }
+  if (level === 'vet') {
+    step = `${streak} unusual results in a row for ${name}.`;
+    advice = 'This keeps happening. Contact your vet and show them these photos. ' + (details[finding] || '');
+  }
+  if (level === 'urgent') advice = 'Call your vet soon and show them the photo. Get urgent care if your cat is bleeding heavily, has severe diarrhea, is very weak or keeps vomiting.';
+  const tone = {ok:'green', watch:'amber', vet:'red', urgent:'red', unclear:'neutral'}[level] || 'neutral';
+  const badge = {ok:'check', watch:'info', vet:'info', urgent:'info', unclear:'camera'}[level] || 'info';
+  const facts = [['Color', observation.color], ['Shape', observation.shape], ['What the AI saw', observation.visible_details]];
+  const clean = text => /\b(?:blood|bleeding|bloody|haemorrhage|hemorrhage)\b/i.test(text || '') ? 'See the result above.' : text;
+  const retake = observation.photo && observation.photo !== 'waste-original.png';
+  return `<div class="health-result ${tone}">
+      <span class="health-badge">${icon(badge)}</span>
+      <div><p class="health-kicker">${level === 'vet' ? 'See your vet' : level === 'watch' ? 'Keep watching' : level === 'urgent' ? 'Call your vet' : 'AI result'}</p>
+      <h3>${title}</h3><p>${escapeHtml(summary)}</p></div>
+    </div>
+    ${step ? `<div class="streak ${tone}" aria-label="${escapeHtml(step)}">${Array.from({length:VET_AFTER}, (_, index) =>
+      `<span class="${index < Math.min(streak, VET_AFTER) ? 'on' : ''}"></span>`).join('')}<p>${escapeHtml(step)}</p></div>` : ''}
+    <div class="callout ${tone === 'green' || tone === 'neutral' ? '' : tone} spaced-small">${icon('info')}<p><strong>What to do</strong><br>${escapeHtml(advice)}</p></div>
+    <dl class="health-facts">${facts.map(([label, value]) => `<div><dt>${label}</dt><dd>${escapeHtml(clean(value))}</dd></div>`).join('')}</dl>
+    ${retake ? `<div class="retake-note"><img src="${visitImage(event, observation.photo)}" alt="Extra photo the AI rated" width="96" height="64"><p class="fine no-margin">The first photo was unclear, so the AI rated a clearer extra photo (${observation.attempts || 2} photos tried).</p></div>`
+      : observation.attempts > 1 ? `<p class="fine">The AI tried ${observation.attempts} photos and none were clear enough.</p>` : ''}
+    <p class="fine no-margin">Photo limits: ${escapeHtml(clean(observation.limitations))}</p>
+    ${level !== 'ok' && level !== 'unclear' ? `<p class="fine spaced-small"><a href="https://www.vet.cornell.edu/departments-centers-and-institutes/cornell-feline-health-center/health-information/feline-health-topics/diarrhea" target="_blank" rel="noopener noreferrer">Cornell Feline Health Center</a>${finding === 'hard' ? ' · <a href="https://vcahospitals.com/all-pets-hospital/know-your-pet/constipation-in-cats" target="_blank" rel="noopener noreferrer">VCA constipation guidance</a>' : ''}</p>` : ''}`;
 }
 
 function aiObservation(event) {
@@ -378,9 +667,9 @@ function aiObservation(event) {
   if (!event.wasteDetected) return '';
   const message = event.analysisStatus === 'failed'
     ? 'AI could not analyze this photo. PawLog will retry automatically.'
-    : 'Waiting for AI photo observation.';
-  return `<article class="panel spaced"><h2>AI photo observation</h2>
-    ${observation ? stoolGuidance(observation)
+    : 'Waiting for the AI photo check.';
+  return `<article class="panel ai-observation"><div class="panel-heading"><h2>Poop health check</h2>${pill('AI photo check','neutral')}</div>
+    ${observation ? stoolGuidance(observation, event)
       : `<p class="fine" role="status">${message}</p>`}</article>`;
 }
 
@@ -389,7 +678,7 @@ function visitAssignment(event) {
     <label>Assign cat<select name="cat">${catOptions(event.catId)}<option value="new">Create new cat…</option></select></label>
     <label class="new-cat-name" hidden>Cat name<input name="catName" maxlength="60" autocomplete="off"></label>
     <button class="button" type="submit">Save assignment</button>
-    <p class="fine no-margin">Saved in this browser.</p>
+    <p class="fine no-margin">Saved to PawLog, so every device sees it.</p>
   </form>`;
 }
 
@@ -402,9 +691,9 @@ function detail(identifier) {
       ['Waste detection','detection.jpg'],
     ];
     return `${arrowLink('Back to History','#history')}${heading('Camera visit',`${event.date} · ${event.time} MYT`)}
-      ${event.status ? `<p>${pill(event.status)}</p>` : ''}<div class="split-layout">${images.map(([label,file])=>`
+      ${aiObservation(event)}<div class="split-layout ${event.wasteDetected ? 'spaced' : ''}">${images.map(([label,file])=>`
         <article class="panel"><h2>${label}</h2><div class="snapshot full-frame"><img src="${visitImage(event,file)}" alt="${label}"></div>${file === 'cat.jpg' ? visitAssignment(event) : ''}${file === 'detection.jpg' && event.wasteDetected === false ? '<p class="fine spaced no-margin">No poop detected</p>' : ''}</article>
-      `).join('')}</div>${aiObservation(event)}
+      `).join('')}</div>
       <p class="detail-disclaimer spaced">AI can make mistakes. If you’re concerned about your cat’s health, consult a licensed veterinarian.</p>`;
   }
   if(!event) return `${heading('Record not found')}${arrowLink('Back to History','#history')}`;
@@ -412,24 +701,62 @@ function detail(identifier) {
   const failed=event.status==='Failed';
   return `<a class="back-link" href="#history">${icon('arrow')}Back to History</a>${heading('Photo details','Sample photo observation · Nov '+event.date.slice(-2)+', '+event.time,`<button class="button secondary" data-action="retry" data-id="${event.id}" ${pending?'disabled':''}>${icon('clean')}${pending?'Analysis pending':'Preview analysis again'}</button>`)}<div class="split-layout"><div class="stack">${visitPhotos(event)}<article class="panel"><div class="panel-heading"><h2>Litter box photos</h2>${pill('Demo image')}</div><div class="detail-pictures"><div><h3>Original image</h3>${snapshot()}</div><div><h3>Detection image</h3><div class="detection-placeholder">${icon('camera')}No detection output.<br>Detector not connected.</div></div></div><div class="snapshot-meta"><span>${event.kind} · Sample record</span><span>No inference performed</span></div></article><article class="panel"><div class="panel-heading"><h2>Photo observation</h2>${pill(event.status,failed?'red':'amber')}</div>${pending?`<div class="callout">${icon('clock')}<p>Simulated analysis pending.<br><button class="text-link" data-action="finish-analysis" data-id="${event.id}">Show sample result ${icon('arrow')}</button></p></div>`:failed?`<div class="callout red">${icon('info')}<p>Sample analysis failed. The original photo is above.</p></div>`:`<div class="observation-intro"><span class="observation-icon">${icon('clean')}</span><div><h3>No visible stool in this sample.</h3></div></div><dl class="detail-observations"><div><dt>Observed color</dt><dd>Unable to assess</dd></div><div><dt>Observed shape</dt><dd>Unable to assess</dd></div><div><dt>Visible changes</dt><dd>Unable to assess</dd></div><div><dt>Image limitations</dt><dd>Generated sample image</dd></div></dl><div class="callout spaced">${icon('info')}<p><strong>Care guidance</strong><br>Contact your vet if you are concerned about your cat.</p></div>`}<p class="detail-disclaimer">Photo observations are not a diagnosis.</p></article></div><div class="stack"><article class="panel"><h2>Cat assignment</h2>${event.kind==='Box visit'?`<div class="identity-photo"><img src="${escapeHtml(event.visitPhoto)}" class="identity-frame-${event.coverFrame}" alt="Sample cover to help you identify the visiting cat"></div><p class="fine">${event.manualCover?'Your chosen':'Suggested'} cover · Frame 0${event.coverFrame+1} · Demo</p>`:''}<form id="assign-form" data-id="${event.id}" class="form-stack"><label>Assign to a cat<select name="cat">${catOptions(event.catId)}</select></label><button class="button" type="submit">Save assignment</button></form><p class="fine spaced">Changes reset on reload.</p></article></div></div>`;
 }
+async function manageCat(id, remove) {
+  const cat = state.cats.find(item => item.id === id);
+  if (!cat) return;
+  if (remove && !window.confirm(`Delete ${cat.name} permanently? This deletes the profile, its assigned visits and their photos.`)) return;
+  try {
+    const response = await fetch('/api/cats/' + encodeURIComponent(id), {
+      method: remove ? 'DELETE' : 'PATCH',
+      headers: {'Content-Type': 'application/json'},
+      body: remove ? undefined : JSON.stringify({archived: !cat.archived})
+    });
+    if (!response.ok) throw new Error((await response.json()).error || 'Request failed');
+    await refreshVisionVisits();
+    await loadCats();
+  } catch (error) {
+    toast(error.message);
+  }
+}
 function cats() {
-  return `${heading('My Cats','',`<button class="button" data-action="add-cat">${icon('plus')}Add a cat</button>`)}<div class="cat-grid">${state.cats.map((cat,index)=>`<article class="panel cat-profile"><div class="cat-cover ${index%2?'luna':''}">${icon('paw')}<img class="cat-avatar" src="${escapeHtml(cat.photo || asset('mochi.jpg'))}" alt="${cat.photo ? escapeHtml(cat.name) : ''}" width="83" height="83"></div><div class="cat-profile-body"><div class="cat-title"><h2>${escapeHtml(cat.name)}</h2>${pill(cat.sample ? 'Sample profile' : 'Cat profile')}</div><p>${escapeHtml(cat.breed||'Breed not set')}</p><dl class="cat-facts"><div><dt>Age</dt><dd>${cat.age === '' ? 'Age not set' : escapeHtml(cat.age) + ' years old'}</dd></div><div><dt>Assigned records</dt><dd>${visionVisits.filter(event=>event.catId===cat.id).length}</dd></div></dl><div class="cat-card-bottom"><button class="text-link" data-action="cat-history" data-id="${escapeHtml(cat.id)}">View history ${icon('arrow')}</button><button class="icon-button" data-action="edit-cat" data-id="${escapeHtml(cat.id)}" aria-label="Edit ${escapeHtml(cat.name)}">${icon('edit')}</button></div></div></article>`).join('')}<button class="panel cat-add" data-action="add-cat">${icon('cat')}<span class="text-link">${icon('plus')}Add a cat</span></button></div>`;
+  return `${heading('My Cats','',`<button class="button" data-action="add-cat">${icon('plus')}Add a cat</button>`)}<div class="cat-grid">${state.cats.map((cat,index)=>`<article class="panel cat-profile ${cat.archived?'archived':''}"><details class="profile-menu"><summary aria-label="Options for ${escapeHtml(cat.name)}">⋯</summary><div><button data-action="archive-cat" data-id="${escapeHtml(cat.id)}">${cat.archived?'Unarchive':'Archive'}</button><button data-action="delete-cat" data-id="${escapeHtml(cat.id)}">Delete</button></div></details><div class="cat-cover ${index%2?'luna':''}">${icon('paw')}<img class="cat-avatar" src="${escapeHtml(cat.photo || asset('mochi.jpg'))}" alt="${cat.photo ? escapeHtml(cat.name) : ''}" width="83" height="83"></div><div class="cat-profile-body"><div class="cat-title"><h2>${escapeHtml(cat.name)}</h2>${pill(cat.archived ? 'Archived' : cat.sample ? 'Sample profile' : 'Cat profile')}</div><p>${escapeHtml(cat.breed||'Breed not set')}</p><dl class="cat-facts"><div><dt>Age</dt><dd>${cat.age === '' ? 'Age not set' : escapeHtml(cat.age) + ' years old'}</dd></div><div><dt>Assigned records</dt><dd>${visionVisits.filter(event=>event.catId===cat.id).length}</dd></div></dl><div class="cat-card-bottom"><span class="cat-links">${arrowLink('Health trends','#cat/' + encodeURIComponent(cat.id))}<button class="text-link" data-action="cat-history" data-id="${escapeHtml(cat.id)}">View history ${icon('arrow')}</button></span><button class="icon-button" data-action="edit-cat" data-id="${escapeHtml(cat.id)}" aria-label="Edit ${escapeHtml(cat.name)}">${icon('edit')}</button></div></div></article>`).join('')}<button class="panel cat-add" data-action="add-cat">${icon('cat')}<span class="text-link">${icon('plus')}Add a cat</span></button></div>`;
 }
 function cleaning() {
-  const stages=['Queued','Running','Completed'];
-  const active={queued:0,running:1,completed:2}[state.simStage];
-  const simText={idle:'Ready to preview. No physical motor movement.',queued:'Sample request queued. Checking simulated conditions…',running:'Sample cycle running. No startup command was sent.',completed:'Sample cycle completed. No real cleaning was performed.',stopped:'Simulation stopped. Real motor state is unknown.',failed:'Sample request rejected: the selected condition is not clear.'}[state.simStage];
-  return `${heading('Cleaning')}<article id="usb-motor-panel" class="panel" hidden>
-    <h2>USB motor</h2><p id="usb-status" role="status"></p>
-    <div class="action-row"><button class="button" data-action="usb-run" disabled>Run one cycle</button>
-    <button class="button danger" data-action="usb-stop">Stop motor</button></div>
-  </article><p id="usb-hint" class="fine">USB controls are available when the local controller is configured.</p><div class="split-layout spaced"><article class="panel"><div class="panel-heading"><h2>Cleaning simulation</h2>${pill('Simulation only','blue')}</div><label>Simulated conditions<select id="scenario" ${['queued','running'].includes(state.simStage)?'disabled':''}><option value="clear">All conditions clear</option><option value="cat">Cat detected</option><option value="unknown">Vision unknown / expired</option><option value="sensor">Sensor unavailable</option><option value="offline">Communication lost</option></select></label><div class="simulation-track">${stages.map((stage,index)=>`<div class="simulation-step ${active!==undefined&&index<=active?'active':''}"><span>${active!==undefined&&index<active?icon('check'):index+1}</span>${stage}</div>`).join('')}</div><p class="simulation-state" role="status">${simText}</p><div class="action-row"><button class="button secondary" data-action="simulate" ${['queued','running'].includes(state.simStage)?'disabled':''}>${icon('clean')}Run simulation</button><button class="text-link" data-action="hazard" ${['queued','running'].includes(state.simStage)?'':'disabled'}>Simulate interruption</button></div></article><article class="panel"><h2>Hardware checks required</h2><div class="checklist"><div>${icon('clock')}Home / end position feedback</div><div>${icon('clock')}Return-to-home behavior</div><div>${icon('clock')}Jam detection and stopping</div><div>${icon('clock')}Physical stop mechanism</div><div>${icon('clock')}Assembled hardware validation</div></div><div class="callout amber">${icon('info')}<p>Confirm the motor has stopped on the device.</p></div></article></div><article class="panel spaced"><div class="panel-heading"><h2>Control activity</h2>${pill('Preview session')}</div>${state.commands.length?state.commands.map(command=>`<div class="command-row">${icon(command.action==='stop'?'stop':'clean')}<div><strong>${escapeHtml(command.title)}</strong><small>${escapeHtml(command.reason)} · ${escapeHtml(command.time)}</small></div>${pill(command.status,command.status==='Rejected'?'red':'neutral')}</div>`).join(''):empty('No control activity','Run a simulation to see it here.')}</article>`;
+  return `${heading('Cleaning','Press the button to run one motor cycle and show the prototype tilting the tray.')}
+  <div class="split-layout">
+    <article id="motor-panel" class="panel motor-panel">
+      <div class="panel-heading"><h2>Motor control</h2><span id="motor-pill" class="pill neutral">Checking…</span></div>
+      <p id="usb-status" class="motor-status" role="status" aria-live="polite"></p>
+      <div class="motor-actions">
+        <button class="button motor-run" data-action="usb-run" disabled>${icon('clean')}Run motor</button>
+        <button class="button danger" data-action="usb-stop" disabled>${icon('stop')}Stop</button>
+      </div>
+      <div id="remote-hint" class="callout amber" hidden>${icon('lock')}<p>The motor is plugged into the PawLog PC by USB, so these buttons only work on that PC at <strong>http://127.0.0.1:8080/#cleaning</strong> (or <strong>http://localhost:8080/#cleaning</strong>).</p></div>
+      <div class="callout">${icon('info')}<p>One press = tilt, pause, then return. Keep hands clear of the tray and press <strong>Stop</strong> at any time.</p></div>
+    </article>
+    <article class="panel"><h2>Arduino messages</h2><ul id="motor-log" class="motor-log"></ul></article>
+  </div>`;
 }
 function notifications() {
   const records = visionVisits.filter(event=>event.wasteDetected).slice(0,10);
-  return `${heading('Notifications')}<article class="panel">${records.length
+  // Newest serious result per cat, so one ongoing problem shows once.
+  const seen = new Set();
+  const important = visionVisits.filter(event => ['urgent','vet'].includes(event.level) && event.timestamp > Date.now() - 7 * DAY &&
+    !seen.has(event.catId || '') && seen.add(event.catId || ''));
+  const habits = healthCats().flatMap(cat => catBaseline(cat.id).alerts.map(alert => ({...alert, cat})));
+  const alerts = [
+    ...important.map(event => `<div class="notification-row alert ${levelInfo[event.level].tone}"><span class="notification-icon">${icon('info')}</span>
+      <div><h3>${escapeHtml(levelInfo[event.level].label)}</h3><p>${escapeHtml(catName(event.catId))}${event.level === 'vet' ? ` · ${event.streak} unusual results in a row` : ' · possible blood in the photo'}</p><time>${event.date} · ${event.time} MYT</time><br>
+      ${arrowLink('Open full record','#detail/' + event.id)}</div></div>`),
+    ...habits.map(alert => `<div class="notification-row alert ${alert.tone}"><span class="notification-icon">${icon('clock')}</span>
+      <div><h3>${escapeHtml(alert.title)}</h3><p>${escapeHtml(alert.cat.name)} · ${escapeHtml(alert.text)}</p>
+      ${arrowLink('Health trends','#cat/' + (alert.cat.id ? encodeURIComponent(alert.cat.id) : 'unassigned'))}</div></div>`),
+  ];
+  return `${heading('Notifications')}
+    ${alerts.length ? `<article class="panel"><h2>Needs attention</h2>${alerts.join('')}</article>` : ''}
+    <article class="panel ${alerts.length ? 'spaced' : ''}"><h2>Recent results</h2>${records.length
     ? records.map(record=>`<div class="notification-row"><span class="notification-icon">${icon('clean')}</span>
-      <div><h3>Waste detected</h3><p>${escapeHtml(catName(record.catId))}</p><time>${record.date} · ${record.time} MYT</time><br>
+      <div><h3>${levelPill(record) || 'Waste detected'}</h3><p>${escapeHtml(catName(record.catId))}</p><time>${record.date} · ${record.time} MYT</time><br>
       ${arrowLink('Open full record','#detail/' + record.id)}</div></div>`).join('')
     : empty('No notifications','Waste detections will appear here.')}</article>`;
 }
@@ -470,7 +797,7 @@ function currentRoute() {
 }
 function render(moveFocus=false) {
   const route=currentRoute();
-  const views={overview,camera,history,cleaning,cats,notifications,settings,detail:()=>detail(route.id)};
+  const views={overview,camera,history,cleaning,cats,notifications,settings,detail:()=>detail(route.id),cat:()=>catPage(route.id)};
   $('#main').innerHTML=views[route.page]();
   const count = $('#workspace-cat-count');
   if (count) count.textContent = state.cats.length + (state.cats.length === 1 ? ' cat' : ' cats');
@@ -478,7 +805,7 @@ function render(moveFocus=false) {
   if (route.page === 'camera' && state.cameraStream) $('#camera-stream').append(state.cameraStream.image);
   document.title=`PawLog · ${names[route.page]}`;
   $('#breadcrumb-page').textContent=names[route.page];
-  const navPage=route.page==='detail'?'history':route.page;
+  const navPage=route.page==='detail'?'history':route.page==='cat'?'cats':route.page;
   $$('[data-nav]').forEach(link=>{if(link.dataset.nav===navPage)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');});
   const more=$('#more-button');
   if(['cleaning','notifications','settings'].includes(route.page))more.setAttribute('aria-current','page');else more.removeAttribute('aria-current');
@@ -493,15 +820,6 @@ function openCatForm(identifier='') {
   if(cat){form.elements.name.value=cat.name;form.elements.age.value=cat.age;form.elements.breed.value=cat.breed;}
   $('#cat-dialog').showModal();
 }
-function addCommand(title,reason,status,action='simulation') {
-  state.commands.unshift({title,reason,status,action,time:new Date().toLocaleTimeString('en-MY',{hour:'numeric',minute:'2-digit'})});
-}
-function finishSimulation(stage) {
-  clearTimeout(state.simTimer);state.simStage=stage;
-  const command=state.commands.find(item=>item.status==='Running'||item.status==='Queued');
-  if(command)command.status=stage==='completed'?'Completed':'Stopped';
-  if(currentRoute().page==='cleaning')render();
-}
 document.addEventListener('click',event=>{
   if(event.target.closest('.skip-link')){event.preventDefault();$('#main').focus();return;}
   const close=event.target.closest('.close-dialog');
@@ -509,15 +827,15 @@ document.addEventListener('click',event=>{
   const button=event.target.closest('[data-action]');
   if(button&&!button.disabled){
     const action=button.dataset.action;
-    if (action === 'toggle-health-details') {
-      const details = $('#health-rating-details');
-      const expanded = details.hidden;
-      details.hidden = !expanded;
-      button.setAttribute('aria-expanded', String(expanded));
-      button.textContent = expanded ? 'Read less' : 'Read more';
+    if (action === 'usb-run' || action === 'usb-stop') { requestMotor(action.slice(4)); return; }
+    if (action === 'health-range') {
+      healthRange = button.dataset.range;
+      try { localStorage.setItem('pawlog.healthRange', healthRange); } catch {}
+      render();
+      $(`[data-action="health-range"][data-range="${healthRange}"]`)?.focus();
       return;
     }
-    if (action === 'usb-run' || action === 'usb-stop') { requestMotor(action.slice(4)); return; }
+    if (action === 'overview-cat') { state.overviewCat = button.dataset.id; render(); $(`[data-action="overview-cat"][data-id="${CSS.escape(button.dataset.id)}"]`)?.focus(); return; }
     if(action==='automatic-camera-urls'){
       const form=$('#settings-form');
       for(const name of ['streamOverride']){form.elements[name].value='';form.elements[name].setCustomValidity('');}
@@ -537,6 +855,7 @@ document.addEventListener('click',event=>{
     if(action==='account')location.hash='settings';
     if(action==='account-info')toast('Account settings are a design preview. No real sign-in or credentials are used.');
     if(action==='add-cat')openCatForm();
+    if(action==='archive-cat'||action==='delete-cat')manageCat(button.dataset.id,action==='delete-cat');
     if(action==='edit-cat')openCatForm(button.dataset.id);
     if(action==='cat-history'){state.filters={...defaultFilters(),cat:button.dataset.id};state.selectedRecordId='';location.hash='history';}
     if(action==='reset-filters'){
@@ -573,21 +892,6 @@ document.addEventListener('click',event=>{
       state.analysisTimer=setTimeout(()=>{item.status='Review image';if(currentRoute().page==='detail')render();toast('Sample observation displayed. No cloud AI request was made.');},1200);
     }
     if(action==='finish-analysis'){const item=state.events.find(record=>record.id===button.dataset.id);item.status='Review image';render();}
-    if(action==='stop'||action==='hazard'){
-      finishSimulation('stopped');
-      addCommand(action==='hazard'?'Sample interruption':'Stop button preview','No device connected; physical motor state unknown','Not sent','stop');
-      if(currentRoute().page==='cleaning')render();
-      toast('Simulation stopped. No hardware stop was sent; no motor is connected.');
-    }
-    if(action==='simulate'&&!['running','queued'].includes(state.simStage)){
-      const scenario=$('#scenario').value;
-      if(scenario!=='clear'){
-        state.simStage='failed';addCommand('Sample clean request',`${$('#scenario').selectedOptions[0].textContent} — start blocked`,'Rejected');render();
-      }else{
-        state.simStage='queued';addCommand('Sample cleaning cycle','UI simulation only — no physical motor movement','Queued');render();
-        state.simTimer=setTimeout(()=>{state.simStage='running';state.commands[0].status='Running';if(currentRoute().page==='cleaning')render();state.simTimer=setTimeout(()=>finishSimulation('completed'),2400);},900);
-      }
-    }
     if(action==='reset-settings'){
       state.settings=defaultSettings();
       state.cameraError='';
@@ -649,20 +953,22 @@ document.addEventListener('submit',async event=>{
     const record = visionVisits.find(item=>item.id===form.dataset.id);
     if (!record) return;
     let catId = form.elements.cat.value;
-    let cats = state.cats;
-    if (catId === 'new') {
-      const name = form.elements.catName.value.trim();
-      if (!name) { toast('Enter a cat name.'); return; }
-      catId = crypto.randomUUID();
-      cats = [...cats,{id:catId,name,age:'',breed:'',photo:''}];
-    }
+    const button = form.querySelector('button[type="submit"]');
+    button.disabled = true;
     try {
-      saveIdentity(cats,{...assignments,[record.id]:catId});
-    } catch {
-      toast('Browser storage is unavailable. Assignment could not be saved.');
+      if (catId === 'new') {
+        const name = form.elements.catName.value.trim();
+        if (!name) { toast('Enter a cat name.'); return; }
+        catId = crypto.randomUUID();
+        await saveCat({id:catId,name,age:'',breed:'',photo:''});
+      }
+      await assignVisit(record, catId);
+    } catch (error) {
+      toast('Assignment could not be saved. ' + error.message);
       return;
+    } finally {
+      button.disabled = false;
     }
-    record.catId = catId;
     render();
     $('#visit-assignment select').focus();
     toast('Cat assignment saved.');
@@ -713,9 +1019,9 @@ document.addEventListener('submit',async event=>{
     }
     const cat={id:existing?.id||`cat-${Date.now()}`,name,age:form.elements.age.value === '' ? '' : Number(form.elements.age.value),breed:form.elements.breed.value.trim(),photo:image};
     try {
-      saveIdentity(existing ? state.cats.map(item=>item.id===cat.id ? cat : item) : [...state.cats,cat],assignments);
-    } catch {
-      $('#cat-error').textContent='Could not save the profile. Try a smaller photo or check browser storage.';
+      await saveCat(cat);
+    } catch (error) {
+      $('#cat-error').textContent='Could not save the profile. ' + error.message;
       return;
     }
     $('#cat-dialog').close();render();toast('Cat profile saved.');
@@ -728,7 +1034,7 @@ window.addEventListener('hashchange',()=>{
 window.addEventListener('pagehide',stopCameraStream);
 render();
 
-refreshVisionVisits();
+refreshVisionVisits().then(loadCats);
 setInterval(refreshVisionVisits,5000);
 if (localDashboard) {
   refreshDevice();
