@@ -8,7 +8,7 @@ const asset = name => `/static/assets/${name}`;
 const photo = asset('demo-litter-box.png');
 const pill = (label, type = 'neutral', symbol = '') => `<span class="pill ${type}">${symbol ? icon(symbol) : ''}${escapeHtml(label)}</span>`;
 const arrowLink = (label, href) => `<a class="text-link" href="${href}">${escapeHtml(label)}${icon('arrow')}</a>`;
-const names = {overview:'Overview',camera:'Camera',history:'History',detail:'Observation',cleaning:'Cleaning',cats:'My Cats',cat:'Cat health',notifications:'Notifications',settings:'Settings'};
+const names = {overview:'Overview',camera:'Camera',history:'History',detail:'Observation',cleaning:'Cleaning',cats:'My Cats',cat:'Cat health',notifications:'Notifications',settings:'Settings',database:'Database',profile:'Profile'};
 const defaultCameraIp = 'pawlog-cam.local';
 const cameraIpStorageKey = 'pawlog.cameraIp';
 const streamStorageKey = 'pawlog.streamOverride';
@@ -788,8 +788,109 @@ function settings() {
     <section class="settings-section"><h2>Live camera</h2><div class="form-stack">${cameraConnectionFields(config)}</div></section>
     <div class="action-row"><button class="button" type="submit">Save camera settings</button><button class="text-link" type="button" data-action="reset-settings">Reset</button></div>
     <p class="fine spaced no-margin">Live camera settings are saved in this browser.</p></form>
-    <article class="panel"><h2>Database</h2><p class="fine">View saved History records and their database fields.</p><a class="button secondary" href="/database">Open database</a></article><article class="panel"><h2>Automatic monitoring</h2><p class="fine">Set the camera IP, USB port and cleaning mode when starting PawLog on the controller PC.</p></article></div>`;
+    <article class="panel"><h2>Database</h2><p class="fine">View saved History records and their database fields.</p><a class="button secondary" href="#database">Open database</a></article><article class="panel"><h2>Automatic monitoring</h2><p class="fine">Set the camera IP, USB port and cleaning mode when starting PawLog on the controller PC.</p></article></div>`;
 
+}
+// ---- Database page (inside the app, so the left navigation stays) ----
+const LIVE_SITE = 'https://pawlog-workshop-demo.shangkeytchong.chatgpt.site';
+// The local PC dashboard reads the live D1 database through preview.py; photos stay on the live site.
+const dbPhotoBase = localDashboard ? LIVE_SITE : '';
+const db = {page:null, offset:0, selectedId:'', loading:false, status:'Reading the live database…', error:false};
+const dbValue = value => value === null || value === undefined ? 'NULL' : String(value);
+function dbFields(row) {
+  if (!row || !db.page) return `<p class="fine no-margin">${db.page && !db.page.rows.length ? 'No record selected.' : 'Select a record ID to inspect its values.'}</p>`;
+  const fields = db.page.columns.map(column => {
+    const value = row[column.name];
+    let shown = `<dd${value === null ? ' class="db-null"' : ''}>${escapeHtml(dbValue(value))}</dd>`;
+    if (column.name === 'observation' && value !== null) {
+      let text = String(value);
+      try { text = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+      shown = `<dd><pre>${escapeHtml(text)}</pre></dd>`;
+    }
+    return `<dt>${escapeHtml(column.name)}</dt>${shown}`;
+  }).join('');
+  const photos = [['Cat photo','cat.jpg'],['Waste photo','waste-original.png'],['Detection','detection.jpg']].map(([label, name]) =>
+    `<a class="text-link" href="${dbPhotoBase}/visit-image/${encodeURIComponent(row.id)}/${name}" target="_blank" rel="noopener">${label}${icon('arrow')}</a>`).join('');
+  return `<p class="fine no-margin">Raw values from history</p><dl class="db-fields">${fields}<dt>Photos in R2</dt><dd class="db-photos">${photos}</dd></dl>`;
+}
+function database() {
+  const page = db.page;
+  const rows = page ? page.rows : [];
+  const selected = rows.find(row => row.id === db.selectedId) || rows[0];
+  if (selected) db.selectedId = selected.id;
+  const schema = page ? page.columns.map(column => `<tr><td>${escapeHtml(column.name)}</td><td>${escapeHtml(column.type)}</td><td>${[column.pk?'PRIMARY KEY':'',column.notnull?'NOT NULL':''].filter(Boolean).join(' · ')||'Nullable'}</td></tr>`).join('') : '';
+  const body = !page ? `<tr><td colspan="4">${db.error ? 'Could not load records.' : 'Loading…'}</td></tr>` : !rows.length ? `<tr><td colspan="4">No records yet. Completed camera visits will appear here after upload.</td></tr>` :
+    rows.map(row => `<tr class="${row.id === db.selectedId ? 'selected' : ''}"><td><button type="button" class="db-record" data-action="db-select" data-id="${escapeHtml(row.id)}" aria-pressed="${row.id === db.selectedId}">${escapeHtml(row.id)}</button></td>${['captured_at','waste_detected','analysis_status'].map(key => `<td>${escapeHtml(dbValue(row[key]))}</td>`).join('')}</tr>`).join('');
+  const range = page && rows.length ? `${db.offset + 1}–${db.offset + rows.length} of ${page.total}` : page ? '0 records' : '';
+  return `${heading('Database', `Cloudflare D1 · DB · Read only${page ? ' · ' + page.total + (page.total === 1 ? ' record' : ' records') : ''}`, `<button class="button secondary" data-action="db-refresh" ${db.loading ? 'disabled' : ''}>${icon('history')}Refresh records</button>`)}
+  <p id="db-status" class="db-status ${db.error ? 'error' : ''}" role="status" aria-live="polite">${escapeHtml(db.status)}</p>
+  <details class="panel db-schema"><summary>Table structure <span>history · fields and data types</span></summary><div class="db-scroll"><table class="db-table"><thead><tr><th>Field</th><th>Type</th><th>Constraints</th></tr></thead><tbody>${schema}</tbody></table></div></details>
+  <div class="db-layout"><section class="panel db-records" aria-label="Database rows"><div class="db-scroll" tabindex="0" role="region" aria-label="History records table"><table class="db-table"><thead><tr><th scope="col">id</th><th scope="col">captured_at</th><th scope="col">waste_detected</th><th scope="col">analysis_status</th></tr></thead><tbody>${body}</tbody></table></div>
+  <div class="db-pagination"><span>${range}</span><div><button class="button secondary" data-action="db-page" data-dir="-1" ${!page || db.offset === 0 || db.loading ? 'disabled' : ''}>Previous</button><button class="button secondary" data-action="db-page" data-dir="1" ${!page || db.offset + page.limit >= page.total || db.loading ? 'disabled' : ''}>Next</button></div></div></section>
+  <aside class="panel db-detail" aria-labelledby="db-detail-title"><h2 id="db-detail-title">Record fields</h2>${dbFields(selected)}</aside></div>
+  <p class="fine">Live database values. <code>1</code> = waste detected; <code>0</code> = no waste detected. Photos stay in R2 and are linked from each record.</p>`;
+}
+async function loadDatabase(nextOffset = db.offset) {
+  if (db.loading) return;
+  db.loading = true; db.error = false; db.status = 'Reading the live database…';
+  if (currentRoute().page === 'database') render();
+  try {
+    const response = await fetch('/api/database/history?offset=' + nextOffset, {cache:'no-store', signal:AbortSignal.timeout(15000)});
+    if (!response.ok) throw new Error('Database request failed (' + response.status + ').');
+    const page = await response.json();
+    db.page = page; db.offset = page.offset;
+    // A deletion on the last page can leave this offset outside the result set.
+    if (db.offset > 0 && !page.rows.length && page.total > 0) { db.loading = false; return loadDatabase(Math.floor((page.total - 1) / page.limit) * page.limit); }
+    db.status = 'Read from D1 · Updated ' + new Date().toLocaleTimeString();
+  } catch (error) {
+    db.error = true; db.status = error.message + ' Use Refresh records to retry.';
+  } finally {
+    db.loading = false;
+    if (currentRoute().page === 'database') render();
+  }
+}
+
+// ---- Account profile (saved in this browser; PawLog has no sign-in) ----
+const profileKey = 'pawlog.profile';
+function loadProfile() {
+  try { return {name:'', email:'', phone:'', ...JSON.parse(localStorage.getItem(profileKey) || '{}')}; } catch { return {name:'', email:'', phone:''}; }
+}
+function updateAccountButton() {
+  const profile = loadProfile();
+  const avatar = $('.profile-button .owner-avatar');
+  const label = $('.profile-button [data-account-name]');
+  if (avatar) avatar.textContent = (profile.name.trim()[0] || 'Y').toUpperCase();
+  if (label) label.textContent = profile.name.trim() || 'Account';
+}
+function profile() {
+  const me = loadProfile();
+  const cats = state.cats.filter(cat => !cat.archived);
+  const visits = visionVisits.length;
+  const waste = visionVisits.filter(event => event.wasteDetected).length;
+  const last = visionVisits.reduce((latest, event) => !latest || event.timestamp > latest.timestamp ? event : latest, null);
+  const initial = escapeHtml((me.name.trim()[0] || 'Y').toUpperCase());
+  return `${heading('Profile', 'Your PawLog account and household.')}
+  <div class="settings-layout profile-layout"><div class="profile-main">
+    <section class="panel profile-card"><span class="owner-avatar profile-avatar" aria-hidden="true">${initial}</span><div><h2>${escapeHtml(me.name.trim() || 'Cat parent')}</h2><p class="fine no-margin">${escapeHtml(me.email.trim() || 'No email added')}</p><div class="profile-pills">${pill('Cat parent', 'neutral', 'paw')}${pill(state.cats.length + (state.cats.length === 1 ? ' cat' : ' cats'), 'neutral', 'home')}</div></div></section>
+    <form id="profile-form" class="panel"><section class="settings-section"><h2>Personal details</h2><div class="form-stack">
+      <label>Display name<input name="name" maxlength="40" value="${escapeHtml(me.name)}" placeholder="e.g. Terence" autocomplete="name"></label>
+      <label>Email<input name="email" type="email" maxlength="80" value="${escapeHtml(me.email)}" placeholder="name@example.com" autocomplete="email"></label>
+      <label>Phone<input name="phone" type="tel" maxlength="20" value="${escapeHtml(me.phone)}" placeholder="Optional" autocomplete="tel"></label>
+    </div></section>
+    <div class="action-row"><button class="button" type="submit">Save profile</button><button class="text-link" type="button" data-action="reset-profile">Clear</button></div>
+    <p class="fine spaced no-margin">Profile details are saved in this browser only. PawLog has no sign-in or password.</p></form>
+  </div>
+  <div class="profile-side">
+    <article class="panel"><div class="panel-heading"><h2>My household</h2>${arrowLink('My Cats', '#cats')}</div>
+      ${cats.length ? `<ul class="profile-cats">${cats.map(cat => `<li><a href="#cat/${encodeURIComponent(cat.id)}"><img src="${escapeHtml(cat.photo || asset('mochi.jpg'))}" alt="" width="40" height="40"><span>${escapeHtml(cat.name)}<small>${escapeHtml(cat.breed || 'Breed not set')}</small></span>${icon('chevron')}</a></li>`).join('')}</ul>` : `<p class="fine no-margin">No cats yet.</p>`}
+    </article>
+    <article class="panel"><h2>Activity</h2><dl class="status-list">
+      <div class="status-row">${icon('history')}<dt>Visits recorded</dt><dd>${visits}</dd></div>
+      <div class="status-row">${icon('info')}<dt>Waste detected</dt><dd>${waste}</dd></div>
+      <div class="status-row">${icon('clock')}<dt>Last visit</dt><dd>${last ? escapeHtml(last.date + ' ' + last.time) : '—'}</dd></div>
+    </dl></article>
+    <article class="panel"><h2>Shortcuts</h2><div class="profile-links">${arrowLink('Settings', '#settings')}${arrowLink('Database', '#database')}${arrowLink('Notifications', '#notifications')}</div></article>
+  </div></div>`;
 }
 function currentRoute() {
   const parts=location.hash.slice(1).split('/');
@@ -797,19 +898,21 @@ function currentRoute() {
 }
 function render(moveFocus=false) {
   const route=currentRoute();
-  const views={overview,camera,history,cleaning,cats,notifications,settings,detail:()=>detail(route.id),cat:()=>catPage(route.id)};
+  const views={overview,camera,history,cleaning,cats,notifications,settings,database,profile,detail:()=>detail(route.id),cat:()=>catPage(route.id)};
   $('#main').innerHTML=views[route.page]();
   const count = $('#workspace-cat-count');
   if (count) count.textContent = state.cats.length + (state.cats.length === 1 ? ' cat' : ' cats');
   updateDevice();
+  updateAccountButton();
   if (route.page === 'camera' && state.cameraStream) $('#camera-stream').append(state.cameraStream.image);
   document.title=`PawLog · ${names[route.page]}`;
   $('#breadcrumb-page').textContent=names[route.page];
   const navPage=route.page==='detail'?'history':route.page==='cat'?'cats':route.page;
   $$('[data-nav]').forEach(link=>{if(link.dataset.nav===navPage)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');});
   const more=$('#more-button');
-  if(['cleaning','notifications','settings'].includes(route.page))more.setAttribute('aria-current','page');else more.removeAttribute('aria-current');
+  if(['cleaning','notifications','settings','database','profile'].includes(route.page))more.setAttribute('aria-current','page');else more.removeAttribute('aria-current');
   if(route.page==='history')$('#history-filter').elements.cat.value=state.filters.cat;
+  if(route.page==='database'&&!db.page&&!db.loading&&!db.error)loadDatabase();
   if(moveFocus){$('#main').focus({preventScroll:true});window.scrollTo({top:0,behavior:'instant'});}
 }
 function openCatForm(identifier='') {
@@ -852,7 +955,11 @@ document.addEventListener('click',event=>{
       record.selecting=true;render();
       setTimeout(()=>{record.selecting=false;record.coverFrame=1;record.manualCover=false;if(currentRoute().page==='detail'&&currentRoute().id===record.id)render();toast('Demo: full-body frame suggested. No photos were uploaded or analyzed.');},1100);
     }
-    if(action==='account')location.hash='settings';
+    if(action==='account')location.hash='profile';
+    if(action==='db-refresh')loadDatabase();
+    if(action==='db-page')loadDatabase(Math.max(0,db.offset+Number(button.dataset.dir)*(db.page?.limit||25)));
+    if(action==='db-select'){db.selectedId=button.dataset.id;render();$(`[data-action="db-select"][data-id="${CSS.escape(db.selectedId)}"]`)?.focus();}
+    if(action==='reset-profile'){try{localStorage.removeItem(profileKey);}catch{}render();toast('Profile cleared.');}
     if(action==='account-info')toast('Account settings are a design preview. No real sign-in or credentials are used.');
     if(action==='add-cat')openCatForm();
     if(action==='archive-cat'||action==='delete-cat')manageCat(button.dataset.id,action==='delete-cat');
@@ -977,6 +1084,12 @@ document.addEventListener('submit',async event=>{
   if(formId==='assign-form'){
     const record=state.events.find(item=>item.id===form.dataset.id);
     record.catId=form.elements.cat.value;render();toast('Sample assignment updated for this tab.');
+  }
+  if(formId==='profile-form'){
+    if(!form.reportValidity())return;
+    const next={name:form.elements.name.value.trim(),email:form.elements.email.value.trim(),phone:form.elements.phone.value.trim()};
+    try{localStorage.setItem(profileKey,JSON.stringify(next));}catch{toast('Could not save the profile in this browser.');return;}
+    render();toast('Profile saved.');return;
   }
   if(formId==='settings-form'){
     if(!validCameraIp(form.elements.cameraIp.value)){
