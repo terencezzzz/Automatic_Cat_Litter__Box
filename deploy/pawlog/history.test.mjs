@@ -86,9 +86,24 @@ const saved=visits.find(v=>v.id===healthId);
 assert.equal(saved.catId,'mochi');assert.equal(saved.presenceSeconds,42.4);assert.deepEqual(saved.observation,retake);
 assert.equal((await call(`/api/vision-visits/${healthId}/cat`,{catId:''},false,'PUT',site)).status,200);
 assert.equal((await (await call('/api/vision-visits',null,false,'GET')).json()).find(v=>v.id===healthId).catId,'');
-// The 0001 migration file matches what ensureSchema adds.
+// A History action targets just one visit, including all its frames and AI data.
+const deleteFromHistory = (origin, target) => worker.fetch(new Request(site+'/api/vision-visits/'+healthId,{
+  method:'DELETE', headers:{Origin:origin,'X-PawLog-Delete':target}
+}),env);
+assert.equal((await deleteFromHistory('https://evil.example',healthId)).status,401);
+assert.equal((await deleteFromHistory(site,id)).status,401);
+assert.equal((await call('/api/vision-visits/'+healthId,null,false,'DELETE',site)).status,401);
+assert.equal((await deleteFromHistory(site,healthId)).status,200);
+assert.equal(objects.has('vision-visits/'+healthId),false);
+assert.equal(objects.has('vision-visits/'+healthId+'/observation'),false);
+assert.equal(db.prepare('SELECT id FROM history WHERE id=?').get(healthId),undefined);
+assert.ok(objects.has('vision-visits/'+id));
+assert.ok(db.prepare('SELECT id FROM history WHERE id=?').get(id));
+assert.ok(db.prepare('SELECT id FROM cats WHERE id=?').get('mochi'));
+console.log('History record deletion tests passed.');
+// The 0001 migration predates the runtime addition of cats.archived.
 const migrated=new DatabaseSync(':memory:');
 for(const file of ['0000_history.sql','0001_health.sql'])for(const sql of readFileSync(new URL('drizzle/'+file,import.meta.url),'utf8').split('--> statement-breakpoint'))migrated.exec(sql);
 assert.deepEqual(migrated.prepare('PRAGMA table_info(history)').all().map(c=>c.name),viewer.columns.map(c=>c.name));
-assert.deepEqual(migrated.prepare('PRAGMA table_info(cats)').all().map(c=>c.name),db.prepare('PRAGMA table_info(cats)').all().map(c=>c.name));
+assert.deepEqual([...migrated.prepare('PRAGMA table_info(cats)').all().map(c=>c.name),'archived'],db.prepare('PRAGMA table_info(cats)').all().map(c=>c.name));
 console.log('Health tests passed: cats, assignments, origin checks, visit duration, extra photos, retake observations, migration.');

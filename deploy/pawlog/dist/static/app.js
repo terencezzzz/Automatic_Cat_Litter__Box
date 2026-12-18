@@ -8,7 +8,7 @@ const asset = name => `/static/assets/${name}`;
 const photo = asset('demo-litter-box.png');
 const pill = (label, type = 'neutral', symbol = '') => `<span class="pill ${type}">${symbol ? icon(symbol) : ''}${escapeHtml(label)}</span>`;
 const arrowLink = (label, href) => `<a class="text-link" href="${href}">${escapeHtml(label)}${icon('arrow')}</a>`;
-const names = {overview:'Overview',camera:'Camera',history:'History',detail:'Observation',cleaning:'Cleaning',cats:'My Cats',cat:'Cat health',notifications:'Notifications',settings:'Settings'};
+const names = {overview:'Overview',camera:'Camera',history:'History',detail:'Observation',cleaning:'Cleaning',cats:'My Cats',cat:'Cat health',notifications:'Notifications',settings:'Settings',database:'Database',profile:'Profile'};
 const defaultCameraIp = 'pawlog-cam.local';
 const cameraIpStorageKey = 'pawlog.cameraIp';
 const streamStorageKey = 'pawlog.streamOverride';
@@ -35,7 +35,7 @@ const defaultSettings = () => ({cameraIp:defaultCameraIp,streamOverride:''});
 const historyCategories = [
   {name:'Box visit', icon:'paw'},
 ];
-const defaultFilters = () => ({date:'', cat:'', category:'', query:''});
+const defaultFilters = () => ({date:'', cat:'', category:'', observation:''});
 const state = {
   cats: [
     {id:'mochi',name:'Mochi',age:2,breed:'Brown & white tabby',sample:true,photo:asset('mochi.jpg')},
@@ -119,8 +119,7 @@ async function loadCats() {
     const cats = await response.json();
     savedCatIds.clear();
     cats.forEach(cat => savedCatIds.add(cat.id));
-    if (cats.length) state.cats = cats;
-    else if (await migrateBrowserIdentities()) await refreshVisionVisits();
+    state.cats = cats;
     render();
   } catch {
     toast('Could not load cat profiles. Showing sample cats.');
@@ -129,7 +128,9 @@ async function loadCats() {
 
 let device = {};
 let motorRequestPending = false;
-const localDashboard = location.protocol === 'http:' && location.hostname === '127.0.0.1';
+// The local PawLog server answers on any loopback name (127.0.0.1, localhost, [::1]).
+// The hosted site is HTTPS, so it never shows the USB motor buttons.
+const localDashboard = location.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname);
 
 const motorTone = {Ready:'', Running:'blue', Starting:'blue', Blocked:'amber', Fault:'red', Disconnected:'amber'};
 function updateDevice() {
@@ -298,11 +299,48 @@ function startCameraStream() {
 let visionVisits = [];
 let visitStatus = 'Checking for camera visits…';
 
+let visitRevision = 0;
+let deletingRecord = false;
+const recordMenu = id => `<details class="profile-menu record-menu">
+          <summary aria-label="Record options">⋯</summary>
+          <div><button type="button" data-action="delete-record" data-id="${escapeHtml(id)}">Delete</button></div>
+        </details>`;
+async function deleteSelectedRecord(id) {
+  const visit = visionVisits.find(item => item.id === id);
+  if (!visit || deletingRecord) return;
+  const menu = $('.record-menu');
+  menu.open = false;
+  $('summary', menu).focus();
+  if (!window.confirm(`Permanently delete the record from ${visit.date} at ${visit.time} and all its photos? This cannot be undone.`)) return;
+  deletingRecord = true;
+  try {
+    const response = await fetch('/api/vision-visits/' + encodeURIComponent(visit.id), {
+      method:'DELETE', headers:{'X-PawLog-Delete':visit.id}
+    });
+    if (!response.ok && response.status !== 404) throw new Error();
+    visitRevision++;
+    visionVisits = visionVisits.filter(item => item.id !== visit.id);
+    applyHealth();
+    const route = currentRoute();
+    if (route.page === 'detail' && route.id === visit.id) location.replace('#history');
+    else if (route.page === 'history') refreshHistory();
+    else render();
+    toast(response.ok ? 'Record and photos deleted.' : 'Record no longer available.');
+    refreshVisionVisits();
+  } catch {
+    toast('Could not confirm deletion. Refresh History and try again.');
+  } finally {
+    deletingRecord = false;
+  }
+}
+
 async function refreshVisionVisits() {
+  const revision = visitRevision;
   try {
     const response = await fetch('/api/vision-visits', {cache:'no-store', signal:AbortSignal.timeout(4000)});
     if (!response.ok) throw new Error('Visit request failed');
     const records = await response.json();
+    if (revision !== visitRevision) return;
     const previous = JSON.stringify(visionVisits);
     visionVisits = records.map(record => {
       const captured = new Date(record.capturedAt);
@@ -369,14 +407,20 @@ function applyHealth() {
   }
 }
 
+// Three health levels for each poop photo:
+//   Looks healthy   = brown poop that holds its shape.
+//   Looks unusual   = loose, hard or odd-colored poop (fewer than VET_AFTER times in a row).
+//   Looks unhealthy = possible blood, or VET_AFTER unusual results in a row.
+// "Hard to tell" (blurry or covered photo) is not a level and does not change the streak.
 const levelInfo = {
-  ok:{label:'Looks normal',tone:'green'},
-  watch:{label:'Looks unusual · Watch',tone:'amber'},
-  vet:{label:'Unusual again · See vet',tone:'red'},
-  urgent:{label:'Possible blood · Call vet',tone:'red'},
+  ok:{label:'Looks healthy',tone:'green'},
+  watch:{label:'Looks unusual',tone:'amber'},
+  vet:{label:'Looks unhealthy',tone:'red',why:'unusual again'},
+  urgent:{label:'Looks unhealthy',tone:'red',why:'possible blood'},
   unclear:{label:'Hard to tell',tone:'neutral'},
   pending:{label:'Waiting for AI',tone:'blue'},
 };
+const levelText = level => levelInfo[level] ? levelInfo[level].label + (levelInfo[level].why ? ' · ' + levelInfo[level].why : '') : '';
 const levelPill = visit => levelInfo[visit.level] ? pill(levelInfo[visit.level].label, levelInfo[visit.level].tone) : '';
 
 const visitsFor = catId => catId === 'all' ? visionVisits : visionVisits.filter(visit => (visit.catId || '') === catId);
@@ -389,9 +433,9 @@ const inRange = (visit, range, now = Date.now()) => range === 'all' || visit.tim
 
 function healthSummary(catId, range = '7', now = Date.now()) {
   const recent = visitsFor(catId).filter(visit => inRange(visit, range, now));
-  const count = result => recent.filter(visit => visit.result === result).length;
-  return {visits:recent.length, normal:count('normal'), unusual:count('unusual') + count('blood'), unclear:count('unclear'),
-    pending:recent.filter(visit => visit.level === 'pending').length};
+  const count = (...levels) => recent.filter(visit => levels.includes(visit.level)).length;
+  return {visits:recent.length, healthy:count('ok'), unusual:count('watch'), unhealthy:count('vet', 'urgent'),
+    unclear:count('unclear'), pending:count('pending')};
 }
 
 // Compares the last 24 hours with the cat's usual day (previous BASELINE_DAYS days).
@@ -446,7 +490,8 @@ function healthCard(catId, showTrends = true) {
   const summary = healthSummary(catId, healthRange);
   const rangeLabel = healthRanges.find(([value]) => value === healthRange)[1];
   const name = catId === 'all' ? 'All cats' : catName(catId);
-  const tiles = [['Normal', summary.normal, 'green'], ['Unusual', summary.unusual, summary.unusual ? 'amber' : 'neutral'], ['Hard to tell', summary.unclear, 'neutral']];
+  const tiles = [['Healthy', summary.healthy, 'green'], ['Unusual', summary.unusual, summary.unusual ? 'amber' : 'neutral'],
+    ['Unhealthy', summary.unhealthy, summary.unhealthy ? 'red' : 'neutral']];
   const cats = catId === 'all' ? healthCats() : [{id:catId, name}];
   const worst = visitsFor(catId).filter(visit => ['urgent','vet'].includes(visit.level) && inRange(visit, healthRange))[0];
   return `<article class="panel health-card"><div class="panel-heading"><h2>Health summary</h2>${catId !== 'all' && showTrends ? arrowLink('30-day trends', '#cat/' + (catId ? encodeURIComponent(catId) : 'unassigned')) : ''}</div>
@@ -454,8 +499,9 @@ function healthCard(catId, showTrends = true) {
       `<button type="button" data-action="health-range" data-range="${value}" aria-pressed="${value === healthRange}">${label}</button>`).join('')}</div>
     <p class="fine no-margin">${escapeHtml(name)} · ${healthRange === 'all' ? 'all time' : rangeLabel.toLowerCase()} · ${summary.visits} ${summary.visits === 1 ? 'visit' : 'visits'}</p>
     <div class="health-tiles">${tiles.map(([label, value, tone]) => `<div class="health-tile ${tone}"><strong>${value}</strong><span>${label}</span></div>`).join('')}</div>
+    ${summary.unclear ? `<p class="fine no-margin">${summary.unclear} hard to tell (photo not clear enough to rate).</p>` : ''}
     ${summary.pending ? `<p class="fine no-margin">${summary.pending} waiting for the AI.</p>` : ''}
-    ${worst ? `<div class="callout red spaced-small">${icon('info')}<p><strong>${escapeHtml(levelInfo[worst.level].label)}</strong><br>${escapeHtml(catName(worst.catId))} · ${worst.date} ${worst.time}. ${arrowLink('Open record', '#detail/' + worst.id)}</p></div>` : ''}
+    ${worst ? `<div class="callout red spaced-small">${icon('info')}<p><strong>${escapeHtml(levelText(worst.level))}</strong><br>${escapeHtml(catName(worst.catId))} · ${worst.date} ${worst.time}. ${arrowLink('Open record', '#detail/' + worst.id)}</p></div>` : ''}
     <h3 class="health-subheading">Usual habits</h3>
     ${cats.length ? cats.map(cat => baselineBlock(cat.id, cat.name)).join('') : '<p class="fine">Assign visits to a cat to learn its habits.</p>'}
   </article>`;
@@ -504,7 +550,7 @@ function catTrends(catId) {
   return `<article class="panel"><div class="panel-heading"><h2>Last 30 days</h2></div><div class="trend-grid">
     ${barChart('Visits per day', days, day => day.visits, value => String(Math.round(value)))}
     ${barChart('Average visit time', days, day => day.time, seconds)}
-    ${barChart('Unusual poop results', days, day => day.unusual, value => String(Math.round(value)), 'amber')}
+    ${barChart('Unusual or unhealthy poop', days, day => day.unusual, value => String(Math.round(value)), 'amber')}
   </div><p class="fine no-margin">Hover a bar for the exact value. Days without a visit time were recorded before PawLog measured visit length.</p></article>`;
 }
 
@@ -518,13 +564,11 @@ function catPage(identifier) {
 }
 
 function matchingHistoryEvents() {
-  const {date, cat, query} = state.filters;
-  const keyword = query.trim().toLowerCase();
+  const {date, cat, observation} = state.filters;
   return visionVisits.filter(event =>
     (!date || event.date === date) &&
     (!cat || (cat === 'unassigned' ? !event.catId : event.catId === cat)) &&
-    [catName(event.catId), event.kind, event.status, event.date, event.time, event.id]
-      .some(value => value.toLowerCase().includes(keyword))
+    (!observation || (event.status || 'No observation') === observation)
   );
 }
 function eventTimestamp(event) {
@@ -554,14 +598,17 @@ function historyResults() {
       </tr></thead><tbody>${events.map(event => {
         const active = event.id === selected.id;
         return `<tr class="${active ? 'selected-record' : ''}" data-history-row="${event.id}">
-          <td><button class="record-time history-record" type="button" data-action="history-record" data-id="${event.id}" aria-pressed="${active}"><img src="${visitImage(event,'cat.jpg')}" alt="" width="65" height="46"><span><strong>${event.time}</strong><small>${event.date}</small></span></button></td>
+          <td><a class="record-time history-record" href="#detail/${encodeURIComponent(event.id)}"><img src="${visitImage(event,'cat.jpg')}" alt="" width="65" height="46"><span><strong>${event.time}</strong><small>${event.date}</small></span></a></td>
           <td>${escapeHtml(catName(event.catId))}</td><td class="type-column">${event.kind}</td>
           <td>${event.status ? (levelPill(event) || pill(event.status, 'amber')) : ''}</td>
         </tr>`;
-      }).join('')}</tbody></table>` : empty('No records found', visionVisits.length ? 'Try another search or filter.' : 'Completed camera visits will appear here automatically.')}
+      }).join('')}</tbody></table>` : empty('No records found', visionVisits.length ? 'Try changing or resetting the filters.' : 'Completed camera visits will appear here automatically.')}
     </section>
     <aside class="panel history-detail" aria-labelledby="history-detail-title">
-      <h2 id="history-detail-title">Record details</h2>
+      <div class="panel-heading">
+        <h2 id="history-detail-title">Record details</h2>
+        ${selected ? recordMenu(selected.id) : ''}
+      </div>
       <div id="history-selected">${selected ? historyRecordDetails(selected) : '<p class="fine">No record selected.</p>'}</div>
     </aside>
   </div>`;
@@ -578,13 +625,16 @@ function historyRecordDetails(event) {
     </dl>
     ${arrowLink('Open full record', '#detail/' + event.id)}`;
 }
+const observationOptions = [...new Set(Object.values(levelInfo).map(info => info.label)), 'No observation'];
 function history() {
-  const {date, cat, query} = state.filters;
+  const {date, cat, observation} = state.filters;
   return `${heading('History')}<p class="fine" id="vision-status" role="status">${escapeHtml(visitStatus)}</p><form id="history-filter" class="panel filter-bar">
-    <label>Search records<input type="search" name="query" value="${escapeHtml(query)}" placeholder="Cat, event or status"></label>
-    <button class="text-link" type="button" data-action="clear-history-search">Clear search</button>
-    <label>Date (Malaysia time)<input type="date" name="date" value="${escapeHtml(date)}"></label>
+    <label>Date<input type="date" name="date" value="${escapeHtml(date)}"></label>
     <label>Cat<select name="cat">${catOptions(cat,true)}</select></label>
+    <label>Observation<select name="observation">
+      <option value="">All observations</option>
+      ${observationOptions.map(label => `<option${label === observation ? ' selected' : ''}>${label}</option>`).join('')}
+    </select></label>
     <button class="text-link" type="button" data-action="reset-filters">Reset filters</button>
   </form><div id="history-results">${historyResults()}</div>`;
 }
@@ -606,8 +656,7 @@ function stoolGuidance(observation, event = {}) {
   const {appearance, finding, blood} = observation;
   const possibleBlood = blood === 'possible_red' || blood === 'possible_tarry';
   const level = event.level || (possibleBlood ? 'urgent' : appearance === 'typical' ? 'ok' : appearance === 'atypical' ? 'watch' : 'unclear');
-  const title = possibleBlood ? 'Possible blood'
-    : {typical:'Looks normal', atypical:'Looks unusual', unclear:'Hard to tell'}[appearance] || 'Hard to tell';
+  const title = levelInfo[level]?.label || 'Hard to tell';
   const summary = possibleBlood ? (blood === 'possible_red'
       ? 'A red area on the poop may be blood. The photo alone cannot confirm it.'
       : 'A black, tar-like look may mean digested blood. The photo alone cannot confirm it.')
@@ -682,7 +731,7 @@ function detail(identifier) {
       ['After the visit','waste-original.png'],
       ['Waste detection','detection.jpg'],
     ];
-    return `${arrowLink('Back to History','#history')}${heading('Camera visit',`${event.date} · ${event.time} MYT`)}
+    return `<div class="record-toolbar">${arrowLink('Back to History','#history')}${recordMenu(event.id)}</div>${heading('Camera visit',`${event.date} · ${event.time} MYT`)}
       ${aiObservation(event)}<div class="split-layout ${event.wasteDetected ? 'spaced' : ''}">${images.map(([label,file])=>`
         <article class="panel"><h2>${label}</h2><div class="snapshot full-frame"><img src="${visitImage(event,file)}" alt="${label}"></div>${file === 'cat.jpg' ? visitAssignment(event) : ''}${file === 'detection.jpg' && event.wasteDetected === false ? '<p class="fine spaced no-margin">No poop detected</p>' : ''}</article>
       `).join('')}</div>
@@ -693,8 +742,25 @@ function detail(identifier) {
   const failed=event.status==='Failed';
   return `<a class="back-link" href="#history">${icon('arrow')}Back to History</a>${heading('Photo details','Sample photo observation · Nov '+event.date.slice(-2)+', '+event.time,`<button class="button secondary" data-action="retry" data-id="${event.id}" ${pending?'disabled':''}>${icon('clean')}${pending?'Analysis pending':'Preview analysis again'}</button>`)}<div class="split-layout"><div class="stack">${visitPhotos(event)}<article class="panel"><div class="panel-heading"><h2>Litter box photos</h2>${pill('Demo image')}</div><div class="detail-pictures"><div><h3>Original image</h3>${snapshot()}</div><div><h3>Detection image</h3><div class="detection-placeholder">${icon('camera')}No detection output.<br>Detector not connected.</div></div></div><div class="snapshot-meta"><span>${event.kind} · Sample record</span><span>No inference performed</span></div></article><article class="panel"><div class="panel-heading"><h2>Photo observation</h2>${pill(event.status,failed?'red':'amber')}</div>${pending?`<div class="callout">${icon('clock')}<p>Simulated analysis pending.<br><button class="text-link" data-action="finish-analysis" data-id="${event.id}">Show sample result ${icon('arrow')}</button></p></div>`:failed?`<div class="callout red">${icon('info')}<p>Sample analysis failed. The original photo is above.</p></div>`:`<div class="observation-intro"><span class="observation-icon">${icon('clean')}</span><div><h3>No visible stool in this sample.</h3></div></div><dl class="detail-observations"><div><dt>Observed color</dt><dd>Unable to assess</dd></div><div><dt>Observed shape</dt><dd>Unable to assess</dd></div><div><dt>Visible changes</dt><dd>Unable to assess</dd></div><div><dt>Image limitations</dt><dd>Generated sample image</dd></div></dl><div class="callout spaced">${icon('info')}<p><strong>Care guidance</strong><br>Contact your vet if you are concerned about your cat.</p></div>`}<p class="detail-disclaimer">Photo observations are not a diagnosis.</p></article></div><div class="stack"><article class="panel"><h2>Cat assignment</h2>${event.kind==='Box visit'?`<div class="identity-photo"><img src="${escapeHtml(event.visitPhoto)}" class="identity-frame-${event.coverFrame}" alt="Sample cover to help you identify the visiting cat"></div><p class="fine">${event.manualCover?'Your chosen':'Suggested'} cover · Frame 0${event.coverFrame+1} · Demo</p>`:''}<form id="assign-form" data-id="${event.id}" class="form-stack"><label>Assign to a cat<select name="cat">${catOptions(event.catId)}</select></label><button class="button" type="submit">Save assignment</button></form><p class="fine spaced">Changes reset on reload.</p></article></div></div>`;
 }
+async function manageCat(id, remove) {
+  const cat = state.cats.find(item => item.id === id);
+  if (!cat) return;
+  if (remove && !window.confirm(`Delete ${cat.name} permanently? This deletes the profile, its assigned visits and their photos.`)) return;
+  try {
+    const response = await fetch('/api/cats/' + encodeURIComponent(id), {
+      method: remove ? 'DELETE' : 'PATCH',
+      headers: {'Content-Type': 'application/json'},
+      body: remove ? undefined : JSON.stringify({archived: !cat.archived})
+    });
+    if (!response.ok) throw new Error((await response.json()).error || 'Request failed');
+    await refreshVisionVisits();
+    await loadCats();
+  } catch (error) {
+    toast(error.message);
+  }
+}
 function cats() {
-  return `${heading('My Cats','',`<button class="button" data-action="add-cat">${icon('plus')}Add a cat</button>`)}<div class="cat-grid">${state.cats.map((cat,index)=>`<article class="panel cat-profile"><div class="cat-cover ${index%2?'luna':''}">${icon('paw')}<img class="cat-avatar" src="${escapeHtml(cat.photo || asset('mochi.jpg'))}" alt="${cat.photo ? escapeHtml(cat.name) : ''}" width="83" height="83"></div><div class="cat-profile-body"><div class="cat-title"><h2>${escapeHtml(cat.name)}</h2>${pill(cat.sample ? 'Sample profile' : 'Cat profile')}</div><p>${escapeHtml(cat.breed||'Breed not set')}</p><dl class="cat-facts"><div><dt>Age</dt><dd>${cat.age === '' ? 'Age not set' : escapeHtml(cat.age) + ' years old'}</dd></div><div><dt>Assigned records</dt><dd>${visionVisits.filter(event=>event.catId===cat.id).length}</dd></div></dl><div class="cat-card-bottom"><span class="cat-links">${arrowLink('Health trends','#cat/' + encodeURIComponent(cat.id))}<button class="text-link" data-action="cat-history" data-id="${escapeHtml(cat.id)}">View history ${icon('arrow')}</button></span><button class="icon-button" data-action="edit-cat" data-id="${escapeHtml(cat.id)}" aria-label="Edit ${escapeHtml(cat.name)}">${icon('edit')}</button></div></div></article>`).join('')}<button class="panel cat-add" data-action="add-cat">${icon('cat')}<span class="text-link">${icon('plus')}Add a cat</span></button></div>`;
+  return `${heading('My Cats','',`<button class="button" data-action="add-cat">${icon('plus')}Add a cat</button>`)}<div class="cat-grid">${state.cats.map((cat,index)=>`<article class="panel cat-profile ${cat.archived?'archived':''}"><details class="profile-menu"><summary aria-label="Options for ${escapeHtml(cat.name)}">⋯</summary><div><button data-action="archive-cat" data-id="${escapeHtml(cat.id)}">${cat.archived?'Unarchive':'Archive'}</button><button data-action="delete-cat" data-id="${escapeHtml(cat.id)}">Delete</button></div></details><div class="cat-cover ${index%2?'luna':''}">${icon('paw')}<img class="cat-avatar" src="${escapeHtml(cat.photo || asset('mochi.jpg'))}" alt="${cat.photo ? escapeHtml(cat.name) : ''}" width="83" height="83"></div><div class="cat-profile-body"><div class="cat-title"><h2>${escapeHtml(cat.name)}</h2>${pill(cat.archived ? 'Archived' : cat.sample ? 'Sample profile' : 'Cat profile')}</div><p>${escapeHtml(cat.breed||'Breed not set')}</p><dl class="cat-facts"><div><dt>Age</dt><dd>${cat.age === '' ? 'Age not set' : escapeHtml(cat.age) + ' years old'}</dd></div><div><dt>Assigned records</dt><dd>${visionVisits.filter(event=>event.catId===cat.id).length}</dd></div></dl><div class="cat-card-bottom"><span class="cat-links">${arrowLink('Health trends','#cat/' + encodeURIComponent(cat.id))}<button class="text-link" data-action="cat-history" data-id="${escapeHtml(cat.id)}">View history ${icon('arrow')}</button></span><button class="icon-button" data-action="edit-cat" data-id="${escapeHtml(cat.id)}" aria-label="Edit ${escapeHtml(cat.name)}">${icon('edit')}</button></div></div></article>`).join('')}<button class="panel cat-add" data-action="add-cat">${icon('cat')}<span class="text-link">${icon('plus')}Add a cat</span></button></div>`;
 }
 function cleaning() {
   return `${heading('Cleaning','Press the button to run one motor cycle and show the prototype tilting the tray.')}
@@ -706,7 +772,7 @@ function cleaning() {
         <button class="button motor-run" data-action="usb-run" disabled>${icon('clean')}Run motor</button>
         <button class="button danger" data-action="usb-stop" disabled>${icon('stop')}Stop</button>
       </div>
-      <div id="remote-hint" class="callout amber" hidden>${icon('lock')}<p>The motor is plugged into the PawLog PC by USB, so these buttons only work on that PC at <strong>http://127.0.0.1:8080/#cleaning</strong>.</p></div>
+      <div id="remote-hint" class="callout amber" hidden>${icon('lock')}<p>The motor is plugged into the PawLog PC by USB, so these buttons only work on that PC at <strong>http://127.0.0.1:8080/#cleaning</strong> (or <strong>http://localhost:8080/#cleaning</strong>).</p></div>
       <div class="callout">${icon('info')}<p>One press = tilt, pause, then return. Keep hands clear of the tray and press <strong>Stop</strong> at any time.</p></div>
     </article>
     <article class="panel"><h2>Arduino messages</h2><ul id="motor-log" class="motor-log"></ul></article>
@@ -721,7 +787,7 @@ function notifications() {
   const habits = healthCats().flatMap(cat => catBaseline(cat.id).alerts.map(alert => ({...alert, cat})));
   const alerts = [
     ...important.map(event => `<div class="notification-row alert ${levelInfo[event.level].tone}"><span class="notification-icon">${icon('info')}</span>
-      <div><h3>${escapeHtml(levelInfo[event.level].label)}</h3><p>${escapeHtml(catName(event.catId))}${event.level === 'vet' ? ` · ${event.streak} unusual results in a row` : ''}</p><time>${event.date} · ${event.time} MYT</time><br>
+      <div><h3>${escapeHtml(levelInfo[event.level].label)}</h3><p>${escapeHtml(catName(event.catId))}${event.level === 'vet' ? ` · ${event.streak} unusual results in a row` : ' · possible blood in the photo'}</p><time>${event.date} · ${event.time} MYT</time><br>
       ${arrowLink('Open full record','#detail/' + event.id)}</div></div>`),
     ...habits.map(alert => `<div class="notification-row alert ${alert.tone}"><span class="notification-icon">${icon('clock')}</span>
       <div><h3>${escapeHtml(alert.title)}</h3><p>${escapeHtml(alert.cat.name)} · ${escapeHtml(alert.text)}</p>
@@ -763,8 +829,109 @@ function settings() {
     <section class="settings-section"><h2>Live camera</h2><div class="form-stack">${cameraConnectionFields(config)}</div></section>
     <div class="action-row"><button class="button" type="submit">Save camera settings</button><button class="text-link" type="button" data-action="reset-settings">Reset</button></div>
     <p class="fine spaced no-margin">Live camera settings are saved in this browser.</p></form>
-    <article class="panel"><h2>Database</h2><p class="fine">View saved History records and their database fields.</p><a class="button secondary" href="/database">Open database</a></article><article class="panel"><h2>Automatic monitoring</h2><p class="fine">Set the camera IP, USB port and cleaning mode when starting PawLog on the controller PC.</p></article></div>`;
+    <article class="panel"><h2>Database</h2><p class="fine">View saved History records and their database fields.</p><a class="button secondary" href="#database">Open database</a></article><article class="panel"><h2>Automatic monitoring</h2><p class="fine">Set the camera IP, USB port and cleaning mode when starting PawLog on the controller PC.</p></article></div>`;
 
+}
+// ---- Database page (inside the app, so the left navigation stays) ----
+const LIVE_SITE = 'https://pawlog-workshop-demo.shangkeytchong.chatgpt.site';
+// The local PC dashboard reads the live D1 database through preview.py; photos stay on the live site.
+const dbPhotoBase = localDashboard ? LIVE_SITE : '';
+const db = {page:null, offset:0, selectedId:'', loading:false, status:'Reading the live database…', error:false};
+const dbValue = value => value === null || value === undefined ? 'NULL' : String(value);
+function dbFields(row) {
+  if (!row || !db.page) return `<p class="fine no-margin">${db.page && !db.page.rows.length ? 'No record selected.' : 'Select a record ID to inspect its values.'}</p>`;
+  const fields = db.page.columns.map(column => {
+    const value = row[column.name];
+    let shown = `<dd${value === null ? ' class="db-null"' : ''}>${escapeHtml(dbValue(value))}</dd>`;
+    if (column.name === 'observation' && value !== null) {
+      let text = String(value);
+      try { text = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+      shown = `<dd><pre>${escapeHtml(text)}</pre></dd>`;
+    }
+    return `<dt>${escapeHtml(column.name)}</dt>${shown}`;
+  }).join('');
+  const photos = [['Cat photo','cat.jpg'],['Waste photo','waste-original.png'],['Detection','detection.jpg']].map(([label, name]) =>
+    `<a class="text-link" href="${dbPhotoBase}/visit-image/${encodeURIComponent(row.id)}/${name}" target="_blank" rel="noopener">${label}${icon('arrow')}</a>`).join('');
+  return `<p class="fine no-margin">Raw values from history</p><dl class="db-fields">${fields}<dt>Photos in R2</dt><dd class="db-photos">${photos}</dd></dl>`;
+}
+function database() {
+  const page = db.page;
+  const rows = page ? page.rows : [];
+  const selected = rows.find(row => row.id === db.selectedId) || rows[0];
+  if (selected) db.selectedId = selected.id;
+  const schema = page ? page.columns.map(column => `<tr><td>${escapeHtml(column.name)}</td><td>${escapeHtml(column.type)}</td><td>${[column.pk?'PRIMARY KEY':'',column.notnull?'NOT NULL':''].filter(Boolean).join(' · ')||'Nullable'}</td></tr>`).join('') : '';
+  const body = !page ? `<tr><td colspan="4">${db.error ? 'Could not load records.' : 'Loading…'}</td></tr>` : !rows.length ? `<tr><td colspan="4">No records yet. Completed camera visits will appear here after upload.</td></tr>` :
+    rows.map(row => `<tr class="${row.id === db.selectedId ? 'selected' : ''}"><td><button type="button" class="db-record" data-action="db-select" data-id="${escapeHtml(row.id)}" aria-pressed="${row.id === db.selectedId}">${escapeHtml(row.id)}</button></td>${['captured_at','waste_detected','analysis_status'].map(key => `<td>${escapeHtml(dbValue(row[key]))}</td>`).join('')}</tr>`).join('');
+  const range = page && rows.length ? `${db.offset + 1}–${db.offset + rows.length} of ${page.total}` : page ? '0 records' : '';
+  return `${heading('Database', `Cloudflare D1 · DB · Read only${page ? ' · ' + page.total + (page.total === 1 ? ' record' : ' records') : ''}`, `<button class="button secondary" data-action="db-refresh" ${db.loading ? 'disabled' : ''}>${icon('history')}Refresh records</button>`)}
+  <p id="db-status" class="db-status ${db.error ? 'error' : ''}" role="status" aria-live="polite">${escapeHtml(db.status)}</p>
+  <details class="panel db-schema"><summary>Table structure <span>history · fields and data types</span></summary><div class="db-scroll"><table class="db-table"><thead><tr><th>Field</th><th>Type</th><th>Constraints</th></tr></thead><tbody>${schema}</tbody></table></div></details>
+  <div class="db-layout"><section class="panel db-records" aria-label="Database rows"><div class="db-scroll" tabindex="0" role="region" aria-label="History records table"><table class="db-table"><thead><tr><th scope="col">id</th><th scope="col">captured_at</th><th scope="col">waste_detected</th><th scope="col">analysis_status</th></tr></thead><tbody>${body}</tbody></table></div>
+  <div class="db-pagination"><span>${range}</span><div><button class="button secondary" data-action="db-page" data-dir="-1" ${!page || db.offset === 0 || db.loading ? 'disabled' : ''}>Previous</button><button class="button secondary" data-action="db-page" data-dir="1" ${!page || db.offset + page.limit >= page.total || db.loading ? 'disabled' : ''}>Next</button></div></div></section>
+  <aside class="panel db-detail" aria-labelledby="db-detail-title"><h2 id="db-detail-title">Record fields</h2>${dbFields(selected)}</aside></div>
+  <p class="fine">Live database values. <code>1</code> = waste detected; <code>0</code> = no waste detected. Photos stay in R2 and are linked from each record.</p>`;
+}
+async function loadDatabase(nextOffset = db.offset) {
+  if (db.loading) return;
+  db.loading = true; db.error = false; db.status = 'Reading the live database…';
+  if (currentRoute().page === 'database') render();
+  try {
+    const response = await fetch('/api/database/history?offset=' + nextOffset, {cache:'no-store', signal:AbortSignal.timeout(15000)});
+    if (!response.ok) throw new Error('Database request failed (' + response.status + ').');
+    const page = await response.json();
+    db.page = page; db.offset = page.offset;
+    // A deletion on the last page can leave this offset outside the result set.
+    if (db.offset > 0 && !page.rows.length && page.total > 0) { db.loading = false; return loadDatabase(Math.floor((page.total - 1) / page.limit) * page.limit); }
+    db.status = 'Read from D1 · Updated ' + new Date().toLocaleTimeString();
+  } catch (error) {
+    db.error = true; db.status = error.message + ' Use Refresh records to retry.';
+  } finally {
+    db.loading = false;
+    if (currentRoute().page === 'database') render();
+  }
+}
+
+// ---- Account profile (saved in this browser; PawLog has no sign-in) ----
+const profileKey = 'pawlog.profile';
+function loadProfile() {
+  try { return {name:'', email:'', phone:'', ...JSON.parse(localStorage.getItem(profileKey) || '{}')}; } catch { return {name:'', email:'', phone:''}; }
+}
+function updateAccountButton() {
+  const profile = loadProfile();
+  const avatar = $('.profile-button .owner-avatar');
+  const label = $('.profile-button [data-account-name]');
+  if (avatar) avatar.textContent = (profile.name.trim()[0] || 'Y').toUpperCase();
+  if (label) label.textContent = profile.name.trim() || 'Account';
+}
+function profile() {
+  const me = loadProfile();
+  const cats = state.cats.filter(cat => !cat.archived);
+  const visits = visionVisits.length;
+  const waste = visionVisits.filter(event => event.wasteDetected).length;
+  const last = visionVisits.reduce((latest, event) => !latest || event.timestamp > latest.timestamp ? event : latest, null);
+  const initial = escapeHtml((me.name.trim()[0] || 'Y').toUpperCase());
+  return `${heading('Profile', 'Your PawLog account and household.')}
+  <div class="settings-layout profile-layout"><div class="profile-main">
+    <section class="panel profile-card"><span class="owner-avatar profile-avatar" aria-hidden="true">${initial}</span><div><h2>${escapeHtml(me.name.trim() || 'Cat parent')}</h2><p class="fine no-margin">${escapeHtml(me.email.trim() || 'No email added')}</p><div class="profile-pills">${pill('Cat parent', 'neutral', 'paw')}${pill(state.cats.length + (state.cats.length === 1 ? ' cat' : ' cats'), 'neutral', 'home')}</div></div></section>
+    <form id="profile-form" class="panel"><section class="settings-section"><h2>Personal details</h2><div class="form-stack">
+      <label>Display name<input name="name" maxlength="40" value="${escapeHtml(me.name)}" placeholder="e.g. Terence" autocomplete="name"></label>
+      <label>Email<input name="email" type="email" maxlength="80" value="${escapeHtml(me.email)}" placeholder="name@example.com" autocomplete="email"></label>
+      <label>Phone<input name="phone" type="tel" maxlength="20" value="${escapeHtml(me.phone)}" placeholder="Optional" autocomplete="tel"></label>
+    </div></section>
+    <div class="action-row"><button class="button" type="submit">Save profile</button><button class="text-link" type="button" data-action="reset-profile">Clear</button></div>
+    <p class="fine spaced no-margin">Profile details are saved in this browser only. PawLog has no sign-in or password.</p></form>
+  </div>
+  <div class="profile-side">
+    <article class="panel"><div class="panel-heading"><h2>My household</h2>${arrowLink('My Cats', '#cats')}</div>
+      ${cats.length ? `<ul class="profile-cats">${cats.map(cat => `<li><a href="#cat/${encodeURIComponent(cat.id)}"><img src="${escapeHtml(cat.photo || asset('mochi.jpg'))}" alt="" width="40" height="40"><span>${escapeHtml(cat.name)}<small>${escapeHtml(cat.breed || 'Breed not set')}</small></span>${icon('chevron')}</a></li>`).join('')}</ul>` : `<p class="fine no-margin">No cats yet.</p>`}
+    </article>
+    <article class="panel"><h2>Activity</h2><dl class="status-list">
+      <div class="status-row">${icon('history')}<dt>Visits recorded</dt><dd>${visits}</dd></div>
+      <div class="status-row">${icon('info')}<dt>Waste detected</dt><dd>${waste}</dd></div>
+      <div class="status-row">${icon('clock')}<dt>Last visit</dt><dd>${last ? escapeHtml(last.date + ' ' + last.time) : '—'}</dd></div>
+    </dl></article>
+    <article class="panel"><h2>Shortcuts</h2><div class="profile-links">${arrowLink('Settings', '#settings')}${arrowLink('Database', '#database')}${arrowLink('Notifications', '#notifications')}</div></article>
+  </div></div>`;
 }
 function currentRoute() {
   const parts=location.hash.slice(1).split('/');
@@ -772,19 +939,21 @@ function currentRoute() {
 }
 function render(moveFocus=false) {
   const route=currentRoute();
-  const views={overview,camera,history,cleaning,cats,notifications,settings,detail:()=>detail(route.id),cat:()=>catPage(route.id)};
+  const views={overview,camera,history,cleaning,cats,notifications,settings,database,profile,detail:()=>detail(route.id),cat:()=>catPage(route.id)};
   $('#main').innerHTML=views[route.page]();
   const count = $('#workspace-cat-count');
   if (count) count.textContent = state.cats.length + (state.cats.length === 1 ? ' cat' : ' cats');
   updateDevice();
+  updateAccountButton();
   if (route.page === 'camera' && state.cameraStream) $('#camera-stream').append(state.cameraStream.image);
   document.title=`PawLog · ${names[route.page]}`;
   $('#breadcrumb-page').textContent=names[route.page];
   const navPage=route.page==='detail'?'history':route.page==='cat'?'cats':route.page;
   $$('[data-nav]').forEach(link=>{if(link.dataset.nav===navPage)link.setAttribute('aria-current','page');else link.removeAttribute('aria-current');});
   const more=$('#more-button');
-  if(['cleaning','notifications','settings'].includes(route.page))more.setAttribute('aria-current','page');else more.removeAttribute('aria-current');
+  if(['cleaning','notifications','settings','database','profile'].includes(route.page))more.setAttribute('aria-current','page');else more.removeAttribute('aria-current');
   if(route.page==='history')$('#history-filter').elements.cat.value=state.filters.cat;
+  if(route.page==='database'&&!db.page&&!db.loading&&!db.error)loadDatabase();
   if(moveFocus){$('#main').focus({preventScroll:true});window.scrollTo({top:0,behavior:'instant'});}
 }
 function openCatForm(identifier='') {
@@ -799,7 +968,9 @@ document.addEventListener('click',event=>{
   if(event.target.closest('.skip-link')){event.preventDefault();$('#main').focus();return;}
   const close=event.target.closest('.close-dialog');
   if(close){close.closest('dialog').close();return;}
+  if (!event.target.closest('.record-menu')) $('.record-menu[open]')?.removeAttribute('open');
   const button=event.target.closest('[data-action]');
+  if (button?.dataset.action === 'delete-record') { deleteSelectedRecord(button.dataset.id); return; }
   if(button&&!button.disabled){
     const action=button.dataset.action;
     if (action === 'usb-run' || action === 'usb-stop') { requestMotor(action.slice(4)); return; }
@@ -827,9 +998,14 @@ document.addEventListener('click',event=>{
       record.selecting=true;render();
       setTimeout(()=>{record.selecting=false;record.coverFrame=1;record.manualCover=false;if(currentRoute().page==='detail'&&currentRoute().id===record.id)render();toast('Demo: full-body frame suggested. No photos were uploaded or analyzed.');},1100);
     }
-    if(action==='account')location.hash='settings';
+    if(action==='account')location.hash='profile';
+    if(action==='db-refresh')loadDatabase();
+    if(action==='db-page')loadDatabase(Math.max(0,db.offset+Number(button.dataset.dir)*(db.page?.limit||25)));
+    if(action==='db-select'){db.selectedId=button.dataset.id;render();$(`[data-action="db-select"][data-id="${CSS.escape(db.selectedId)}"]`)?.focus();}
+    if(action==='reset-profile'){try{localStorage.removeItem(profileKey);}catch{}render();toast('Profile cleared.');}
     if(action==='account-info')toast('Account settings are a design preview. No real sign-in or credentials are used.');
     if(action==='add-cat')openCatForm();
+    if(action==='archive-cat'||action==='delete-cat')manageCat(button.dataset.id,action==='delete-cat');
     if(action==='edit-cat')openCatForm(button.dataset.id);
     if(action==='cat-history'){state.filters={...defaultFilters(),cat:button.dataset.id};state.selectedRecordId='';location.hash='history';}
     if(action==='reset-filters'){
@@ -846,14 +1022,6 @@ document.addEventListener('click',event=>{
       state.sortAscending=!state.sortAscending;
       refreshHistory('[data-action="history-sort"]');
     }
-    if(action==='clear-history-search'){
-      state.filters.query='';
-      const search=$('#history-filter').elements.query;
-      search.value='';
-      refreshHistory();
-      search.focus();
-    }
-
     if(action==='toggle-stream'){
       if(state.cameraStream){stopCameraStream();render();}
       else startCameraStream();
@@ -875,15 +1043,11 @@ document.addEventListener('click',event=>{
     }
   }
   const historyRow=event.target.closest('[data-history-row]');
-  if(historyRow) {
-    const selected = visionVisits.find(record => record.id === historyRow.dataset.historyRow);
-    state.selectedRecordId = selected.id;
-    $$('[data-history-row]').forEach(row => {
-      const active = row === historyRow;
-      row.classList.toggle('selected-record', active);
-      $('[data-action="history-record"]', row).setAttribute('aria-pressed', active);
-    });
-    $('#history-selected').innerHTML = historyRecordDetails(selected);
+  if (historyRow) {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    state.selectedRecordId = historyRow.dataset.historyRow;
+    if (!event.target.closest('a')) location.hash = $('.history-record', historyRow).hash;
+    return;
   }
   if(event.target.closest('#more-button'))$('#more-dialog').showModal();
   if(event.target.closest('#more-dialog a'))$('#more-dialog').close();
@@ -901,11 +1065,6 @@ document.addEventListener('input',event=>{
     }
   }
 });
-document.addEventListener('input', event => {
-  if(event.target.form?.id !== 'history-filter' || event.target.name !== 'query') return;
-  state.filters.query=event.target.value;
-  refreshHistory();
-});
 document.addEventListener('change',event=>{
   if (event.target.form?.id === 'visit-assignment' && event.target.name === 'cat') {
     const field = event.target.form.elements.catName;
@@ -913,7 +1072,7 @@ document.addEventListener('change',event=>{
     field.closest('label').hidden = !field.required;
     if (field.required) field.focus();
   }
-  if(event.target.form?.id==='history-filter' && ['date','cat'].includes(event.target.name)){
+  if(event.target.form?.id==='history-filter' && ['date','cat','observation'].includes(event.target.name)){
     state.filters[event.target.name]=event.target.value;
     refreshHistory();
   }
@@ -951,6 +1110,12 @@ document.addEventListener('submit',async event=>{
   if(formId==='assign-form'){
     const record=state.events.find(item=>item.id===form.dataset.id);
     record.catId=form.elements.cat.value;render();toast('Sample assignment updated for this tab.');
+  }
+  if(formId==='profile-form'){
+    if(!form.reportValidity())return;
+    const next={name:form.elements.name.value.trim(),email:form.elements.email.value.trim(),phone:form.elements.phone.value.trim()};
+    try{localStorage.setItem(profileKey,JSON.stringify(next));}catch{toast('Could not save the profile in this browser.');return;}
+    render();toast('Profile saved.');return;
   }
   if(formId==='settings-form'){
     if(!validCameraIp(form.elements.cameraIp.value)){
@@ -1001,9 +1166,13 @@ document.addEventListener('submit',async event=>{
     $('#cat-dialog').close();render();toast('Cat profile saved.');
   }
 });
-window.addEventListener('hashchange',()=>{
+window.addEventListener('hashchange',event=>{
   if (currentRoute().page !== 'camera') stopCameraStream();
   render(true);
+  if (currentRoute().page === 'history' && new URL(event.oldURL).hash.startsWith('#detail/')) {
+    $('.selected-record .history-record')?.focus({preventScroll:true});
+    $('.selected-record')?.scrollIntoView({block:'nearest',behavior:'instant'});
+  }
 });
 window.addEventListener('pagehide',stopCameraStream);
 render();

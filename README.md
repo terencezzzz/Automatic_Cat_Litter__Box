@@ -1,35 +1,139 @@
-# Automatic Cat Litter Box / PawLog
+# Smart Automatic Cat Litter Box with AI-Based Waste Detection
 
-ESP32-CAM supplies live video and photos over Wi-Fi. A Windows PC detects cat visits and waste and can control the Uno over USB. The monitor can also upload visits and Groq observations to https://pawlog-workshop-demo.shangkeytchong.chatgpt.site/#history.
+A low-cost self-cleaning cat litter box that **sees** what happens in the tray.
+A Wi-Fi camera watches the litter, AI on a PC spots the cat and any poop, a motor tilts the tray to clean it,
+and every visit is saved to **PawLog**, a website where the owner can check visits and a simple poop health level from anywhere.
 
-## Start monitoring
+Workshop II (BAXU 3923) · Group 12 · Faculty of Artificial Intelligence and Cyber Security, UTeM · Semester 1 2026/2027
 
-1. Install dependencies from requirements.txt in .venv and supply both weights as described in models/README.md.
-2. Copy .env.example to .env and configure Groq locally.
-3. Connect the camera and PC to the same network. Verify http://pawlog-cam.local/capture.
-4. Double-click src/vision/start-camera-monitor.cmd and press Enter for the default camera name.
+| | |
+|---|---|
+| 🎞️ **Project presentation** | https://terencezzzz.github.io/Automatic_Cat_Litter__Box/ |
+| 🐾 **PawLog website** | https://pawlog-workshop-demo.shangkeytchong.chatgpt.site |
 
-The PC must stay running. Six seconds of continuous cat detection confirms a visit. Ten seconds without detection plus a fresh-frame check triggers waste detection. Photos and JSON are saved under outputs/vision/auto-*/. Pending uploads retry every 15 seconds; failed AI analysis retries after five minutes.
+---
 
-## PawLog and credentials
+## The problem
 
-Hosted History, photographs and AI observations are public by owner choice. Camera live video requires the viewer to reach the camera locally. Online History can be viewed remotely after upload.
+- **Scooping by hand is tiring and unhygienic.** Waste left in the tray smells and can make the cat avoid the box.
+- **Owners are not always home** to clean right after the cat uses the box, and they have no record of when or how often it was used.
+- **Commercial self-cleaning boxes are expensive** and almost none of them look at the cat's poop, even though changes in stool are an early sign of illness.
 
-The configured PC stores the upload credential in ignored outputs/vision/.pawlog-upload-key. Transfer this privately to a fresh PC. Hosted PAWLOG_UPLOAD_KEY must match. Groq credentials are read locally from .env. Runtime photos, credentials and model binaries must stay excluded from Git.
+## Our solution
 
-AI describes stool appearance and possible abnormalities with care guidance. AI can make mistakes. Consult a licensed veterinarian about concerns. A photo cannot establish overall cat health.
+| Module | What it does |
+|---|---|
+| **1. Waste detection** | An ESP32-CAM above the tray sends a photo to the PC every 2 s. A pre-trained **YOLO26n** model confirms a cat visit (cat seen for 6 s). After the cat leaves (10 s with no cat plus one more clear photo), our **custom-trained YOLO26n** model checks the litter for poop. |
+| **2. Automatic cleaning** | The PC tells an **Arduino Uno** to run one cleaning cycle. Through an **IBT-2 (BTS7960)** driver, a DC geared motor tilts the tray, holds it so waste slides into the waste compartment, then returns it. The cycle stops if a cat appears again. |
+| **3. Smart monitoring** | When poop is found, a vision AI on **Groq** (`qwen/qwen3.8-27b`) describes its colour and shape. The visit, photos and result are uploaded to **PawLog**, which shows a three-level check: 🟢 *Looks healthy*, 🟠 *Looks unusual*, 🔴 *Looks unhealthy*, plus visit history, 30-day trends per cat and a vet alert after repeated unusual results. |
 
-## Firmware
+## How it fits together
 
-CameraWebServer uses 115200 baud and advertises pawlog-cam.local. See src/firmware/camera/CameraWebServer/WIFI_SETUP.md for upload settings and src/firmware/WIRING_GUIDE.md for UNO and IBT-2 connections.
+![System architecture](docs/readme/architecture.png)
 
-For automatic cleaning or a supervised cycle from the local dashboard, use the [PawLog controller guide](src/firmware/controller/PawLogController/README.md). It includes the Uno sketch, HOME and TILT switch connections, occupancy calibration, Windows startup commands and independent photo-only model tests. The diagnostic sketches remain available for bench testing.
+```mermaid
+flowchart LR
+    A[ESP32-CAM<br/>photo every 2 s] --> B{Cat seen<br/>for 6 s?}
+    B -- yes --> C{Cat gone<br/>for 10 s?}
+    C -- yes --> D[Poop detection<br/>YOLO26n]
+    C -- yes --> M[Arduino tilts<br/>the tray]
+    D -- poop found --> G[Groq vision AI<br/>colour and shape]
+    D -- no poop --> U
+    G --> U[Upload visit to<br/>PawLog website]
+    U --> O[Owner checks<br/>health level and trends]
+```
 
-## Source layout
+## Results
 
-- src/vision contains detection, monitoring and upload scripts.
-- src/webapp contains the local viewer, Groq client and earlier backend drafts.
-- deploy/pawlog contains the hosted Worker, frontend and Sites manifest. Run node build.mjs there to create dist/server/index.js. Hosting uses the BUCKET R2 binding.
-- src/firmware contains ESP32-CAM firmware, the PawLog Uno controller and diagnostic sketches.
+**Poop detection model** (Roboflow test set)
 
-Double-click preview-webapp.cmd for an optional local History viewer. The published website receives records directly from the configured monitoring PC.
+| mAP@50 | Precision | Recall | F1 score |
+|:---:|:---:|:---:|:---:|
+| **78.7 %** | **86.1 %** | **77.5 %** | **81.6 %** |
+
+**Prototype tests** (9 automatic visits on the real camera)
+
+- Poop was detected in **9 of 9** visits.
+- Model inference time: about **77 ms** per photo on the PC CPU.
+- Waste check happens about **14.5 s** after the cat leaves.
+
+The website was also tested with 30 days of demo data from a simulated cat named "Lucky", and it picked up the sick days with the correct health levels and vet alert.
+
+> The AI health check is a guide only. It cannot replace a veterinarian.
+
+## Hardware
+
+| Part | Role |
+|---|---|
+| ESP32-CAM (AI Thinker) | Wi-Fi camera above the tray, `http://pawlog-cam.local/capture` |
+| Windows PC / laptop | Runs both AI models, the visit logic, the local dashboard and the upload |
+| Arduino Uno | Receives commands from the PC over USB (9600 baud) |
+| IBT-2 (BTS7960) + DC geared motor | Tilts and returns the litter tray (separate motor supply with cut-off switch) |
+| Litter tray, waste compartment, enclosure | The box itself (cardboard prototype) |
+
+Wiring: [`src/firmware/WIRING_GUIDE.md`](src/firmware/WIRING_GUIDE.md)
+
+## Software
+
+- **Python 3**: Ultralytics YOLO, OpenCV, pyserial
+- **Arduino IDE (C++)**: ESP32-CAM firmware and Uno sketches
+- **Roboflow**: labelling litter photos and training the poop model
+- **Groq API**: cloud vision AI that describes the poop photo
+- **PawLog website**: HTML, CSS, JavaScript, a Worker API with a D1 database (visits, cats) and R2 storage (photos)
+
+## Getting started
+
+1. Create a `.venv` and install [`requirements.txt`](requirements.txt). Put both model files in `models/` as described in [`models/README.md`](models/README.md) (`yolo26n.pt` for cats, `weights.pt` for poop).
+2. Copy `.env.example` to `.env` and set your Groq key.
+3. Flash the camera ([`WIFI_SETUP.md`](src/firmware/camera/CameraWebServer/WIFI_SETUP.md)), connect the camera and the PC to the same Wi-Fi, and check that `http://pawlog-cam.local/capture` opens a photo.
+4. Flash the Uno with the motor sketch in [`src/firmware/diagnostics/MotorTest`](src/firmware/diagnostics/MotorTest) and connect it to the PC by USB.
+5. Start the camera, motor and local dashboard together:
+
+   ```bat
+   .\.venv\Scripts\python.exe -m src.webapp.preview --camera pawlog-cam.local --motor-test COM3
+   ```
+
+   Change `COM3` to your Uno's port. You can also double-click [`src/vision/start-camera-monitor.cmd`](src/vision/start-camera-monitor.cmd) to run the camera monitor only.
+
+The PC must stay on while monitoring. Each visit is saved under `outputs/vision/auto-*/`. Uploads that fail are retried every 15 s, and a failed AI analysis is retried after five minutes.
+
+For the full controller version with limit switches and an occupancy sensor, see the [PawLog controller guide](src/firmware/controller/PawLogController/README.md).
+
+### Credentials
+
+- The upload key is kept in the ignored file `outputs/vision/.pawlog-upload-key` and must match `PAWLOG_UPLOAD_KEY` on the website. Copy it privately to a new PC.
+- The Groq key is read from `.env`.
+- Never commit photos, keys or `.pt` model files.
+
+## Repository layout
+
+```
+src/vision/     cat and poop detection, visit monitor, motor control, website upload
+src/webapp/     local dashboard (preview.py), Groq client, website front end
+src/firmware/   ESP32-CAM firmware, Arduino Uno controller and test sketches
+deploy/pawlog/  hosted PawLog website (Worker API, D1 migrations, front end)
+models/         where the .pt model files go (not in Git)
+```
+
+To build the hosted website, run `node build.mjs` in `deploy/pawlog`.
+
+## Limitations and future work
+
+- The prototype is cardboard and the motor cycle is timed. Next step: a plywood or acrylic body with HOME and TILT limit switches and an ultrasonic occupancy sensor.
+- A Windows PC must stay on, and the AI check and website need internet. Next step: move the AI to a small edge device.
+- Add a "waste compartment full" alert, recognise which cat used the box, and collect more real photos to retrain the model.
+
+## Team
+
+| Member |
+|---|
+| Muhammad Iman 'Imran bin Mohd Rusman |
+| Terence Tay Zhe Zhi |
+| Shahmi Izzudin bin Zulkarnain |
+| Muhammad Arib bin Harom |
+
+Supervisor: **Dr. Hairol Nizam bin Mohd Shah**
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE).

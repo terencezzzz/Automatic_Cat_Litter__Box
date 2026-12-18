@@ -119,6 +119,12 @@ function ensureSchema(env) {
     if (!columns.has('presence_seconds')) await env.DB.prepare('ALTER TABLE history ADD COLUMN presence_seconds REAL').run();
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cats (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, age REAL,
       breed TEXT NOT NULL DEFAULT '', photo TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL)`).run();
+    const catColumns=await env.DB.prepare('PRAGMA table_info(cats)').all();
+    if (!catColumns.results.some(column=>column.name==='archived')) {
+      try { await env.DB.prepare('ALTER TABLE cats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0').run(); }
+      catch(error) { if (!String(error.message).includes('duplicate column')) throw error; }
+    }
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS deleted_cat_visits(id TEXT PRIMARY KEY,cat_id TEXT NOT NULL)').run();
     await env.DB.prepare('CREATE INDEX IF NOT EXISTS history_cat_id ON history(cat_id, captured_at)').run();
   })().catch(error => { schemaReady = null; throw error; });
   return schemaReady;
@@ -143,7 +149,7 @@ async function readSmallJson(request,limit) {
   try { return [await request.json(),null]; } catch { return [null,json({error:'Invalid JSON'},400)]; }
 }
 
-const catRow = row => ({id:row.id,name:row.name,age:row.age ?? '',breed:row.breed,photo:row.photo});
+const catRow = row => ({id:row.id,name:row.name,age:row.age ?? '',breed:row.breed,photo:row.photo,archived:!!row.archived});
 
 async function listCats(env) {
   const {results} = await env.DB.prepare('SELECT * FROM cats ORDER BY updated_at, id').all();
@@ -208,12 +214,62 @@ async function migrateHistory(request,env) {
 export default {
   async fetch(request,env) {
     const path = new URL(request.url).pathname;
+    if (path==='/api/demo/lucky') {
+      if (request.method!=='DELETE') return json({error:'Method not allowed'},405);
+      if (!authorizedUpload(request,env)) return json({error:'Unauthorized'},401);
+      const results = await env.DB.batch([
+        env.DB.prepare("DELETE FROM history WHERE cat_id = 'lucky-sim' OR id LIKE 'auto-%-777777' OR id LIKE 'auto-%-777778'"),
+        env.DB.prepare("DELETE FROM cats WHERE id = 'lucky-sim'"),
+      ]);
+      return json({deletedVisits:results[0].meta.changes,deletedCats:results[1].meta.changes});
+    }
     if (path.startsWith('/api/')) await ensureSchema(env);
     if (path==='/api/cats') {
       if (request.method!=='GET') return json({error:'Method not allowed'},405);
       return listCats(env);
     }
+    const demoPhoto = path.match(/^\/api\/demo\/lucky-photo\/(auto-\d{8}-\d{6}-77777[89])$/);
+    if (demoPhoto && request.method==='PUT') {
+      if (!authorizedUpload(request,env)) return json({error:'Unauthorized'},401);
+      const id=demoPhoto[1];
+      const row=await env.DB.prepare("SELECT id FROM history WHERE id=? AND cat_id='lucky-sim'").bind(id).first();
+      if (!row) return json({error:'Lucky visit not found'},404);
+      const [data,error]=await readSmallJson(request,1000000);
+      if (error || typeof data?.photo!=='string' || !base64.test(data.photo)) return json({error:'Invalid photo'},400);
+      const object=await env.BUCKET.get(keyFor(id));
+      if (!object) return json({error:'Visit photos missing'},404);
+      const photos=await object.json();
+      if (data.detection !== undefined) {
+        if (typeof data.detection !== 'string' || !base64.test(data.detection)) return json({error:'Invalid detection'},400);
+        photos['detection.jpg']=data.detection;
+      }
+      photos['cat.jpg']=data.photo;
+      const saved=await env.BUCKET.put(keyFor(id),JSON.stringify(photos),{customMetadata:object.customMetadata,onlyIf:{etagMatches:object.etag}});
+      return saved ? json({id}) : json({error:'Visit changed; retry'},409);
+    }
     const catPath = path.match(/^\/api\/cats\/([A-Za-z0-9-]{1,64})$/);
+    if (catPath && ['DELETE','PATCH'].includes(request.method)) {
+      if (!authorizedEdit(request,env)) return json({error:'Open My Cats to manage profiles'},403);
+      const id=catPath[1];
+      if (request.method==='PATCH') {
+        const [body,error]=await readSmallJson(request,100);
+        if (error || typeof body?.archived!=='boolean') return json({error:'Invalid archive status'},400);
+        const result=await env.DB.prepare('UPDATE cats SET archived=? WHERE id=?').bind(Number(body.archived),id).run();
+        return result.meta.changes ? json({id,archived:body.archived}) : json({error:'Cat not found'},404);
+      }
+      await env.DB.batch([
+        env.DB.prepare('INSERT OR IGNORE INTO deleted_cat_visits(id,cat_id) SELECT id,cat_id FROM history WHERE cat_id=?').bind(id),
+        env.DB.prepare('DELETE FROM history WHERE cat_id=?').bind(id),
+        env.DB.prepare('DELETE FROM cats WHERE id=?').bind(id),
+      ]);
+      for (;;) {
+        const {results}=await env.DB.prepare('SELECT id FROM deleted_cat_visits WHERE cat_id=? LIMIT 100').bind(id).all();
+        if (!results.length) break;
+        await env.BUCKET.delete(results.flatMap(row=>[keyFor(row.id),keyFor(row.id)+'/observation']));
+        await env.DB.batch(results.map(row=>env.DB.prepare('DELETE FROM deleted_cat_visits WHERE id=?').bind(row.id)));
+      }
+      return json({id,deleted:true});
+    }
     if (catPath) {
       if (request.method!=='PUT') return json({error:'Method not allowed'},405);
       return saveCat(request,env,catPath[1]);
@@ -243,12 +299,14 @@ export default {
     const recordPath = path.match(/^\/api\/vision-visits\/(auto-\d{8}-\d{6}-\d{6})$/);
     if (recordPath) {
       if (request.method !== 'DELETE') return json({error:'Method not allowed'},405);
-      if (!authorizedUpload(request,env)) return json({error:'Unauthorized'},401);
       const id = recordPath[1];
+      const fromHistory = request.headers.get('Origin') === new URL(request.url).origin &&
+        request.headers.get('X-PawLog-Delete') === id;
+      if (!fromHistory && !authorizedUpload(request,env)) return json({error:'Unauthorized'},401);
       const key = keyFor(id);
       const record = await env.BUCKET.head(key);
-      if (!record) return json({error:'Visit not found'},404);
-      if (record.customMetadata?.wasteDetected !== 'false') {
+      if (!record && !fromHistory) return json({error:'Visit not found'},404);
+      if (!fromHistory && record.customMetadata?.wasteDetected !== 'false') {
         return json({error:'Only negative detection records can be deleted'},409);
       }
       await env.BUCKET.delete([key,key+'/observation']);
