@@ -35,7 +35,7 @@ const defaultSettings = () => ({cameraIp:defaultCameraIp,streamOverride:''});
 const historyCategories = [
   {name:'Box visit', icon:'paw'},
 ];
-const defaultFilters = () => ({date:'', cat:'', category:'', query:''});
+const defaultFilters = () => ({date:'', cat:'', category:'', observation:''});
 const state = {
   cats: [
     {id:'mochi',name:'Mochi',age:2,breed:'Brown & white tabby',sample:true,photo:asset('mochi.jpg')},
@@ -299,11 +299,48 @@ function startCameraStream() {
 let visionVisits = [];
 let visitStatus = 'Checking for camera visits…';
 
+let visitRevision = 0;
+let deletingRecord = false;
+const recordMenu = id => `<details class="profile-menu record-menu">
+          <summary aria-label="Record options">⋯</summary>
+          <div><button type="button" data-action="delete-record" data-id="${escapeHtml(id)}">Delete</button></div>
+        </details>`;
+async function deleteSelectedRecord(id) {
+  const visit = visionVisits.find(item => item.id === id);
+  if (!visit || deletingRecord) return;
+  const menu = $('.record-menu');
+  menu.open = false;
+  $('summary', menu).focus();
+  if (!window.confirm(`Permanently delete the record from ${visit.date} at ${visit.time} and all its photos? This cannot be undone.`)) return;
+  deletingRecord = true;
+  try {
+    const response = await fetch('/api/vision-visits/' + encodeURIComponent(visit.id), {
+      method:'DELETE', headers:{'X-PawLog-Delete':visit.id}
+    });
+    if (!response.ok && response.status !== 404) throw new Error();
+    visitRevision++;
+    visionVisits = visionVisits.filter(item => item.id !== visit.id);
+    applyHealth();
+    const route = currentRoute();
+    if (route.page === 'detail' && route.id === visit.id) location.replace('#history');
+    else if (route.page === 'history') refreshHistory();
+    else render();
+    toast(response.ok ? 'Record and photos deleted.' : 'Record no longer available.');
+    refreshVisionVisits();
+  } catch {
+    toast('Could not confirm deletion. Refresh History and try again.');
+  } finally {
+    deletingRecord = false;
+  }
+}
+
 async function refreshVisionVisits() {
+  const revision = visitRevision;
   try {
     const response = await fetch('/api/vision-visits', {cache:'no-store', signal:AbortSignal.timeout(4000)});
     if (!response.ok) throw new Error('Visit request failed');
     const records = await response.json();
+    if (revision !== visitRevision) return;
     const previous = JSON.stringify(visionVisits);
     visionVisits = records.map(record => {
       const captured = new Date(record.capturedAt);
@@ -527,13 +564,11 @@ function catPage(identifier) {
 }
 
 function matchingHistoryEvents() {
-  const {date, cat, query} = state.filters;
-  const keyword = query.trim().toLowerCase();
+  const {date, cat, observation} = state.filters;
   return visionVisits.filter(event =>
     (!date || event.date === date) &&
     (!cat || (cat === 'unassigned' ? !event.catId : event.catId === cat)) &&
-    [catName(event.catId), event.kind, event.status, event.date, event.time, event.id]
-      .some(value => value.toLowerCase().includes(keyword))
+    (!observation || (event.status || 'No observation') === observation)
   );
 }
 function eventTimestamp(event) {
@@ -563,14 +598,17 @@ function historyResults() {
       </tr></thead><tbody>${events.map(event => {
         const active = event.id === selected.id;
         return `<tr class="${active ? 'selected-record' : ''}" data-history-row="${event.id}">
-          <td><button class="record-time history-record" type="button" data-action="history-record" data-id="${event.id}" aria-pressed="${active}"><img src="${visitImage(event,'cat.jpg')}" alt="" width="65" height="46"><span><strong>${event.time}</strong><small>${event.date}</small></span></button></td>
+          <td><a class="record-time history-record" href="#detail/${encodeURIComponent(event.id)}"><img src="${visitImage(event,'cat.jpg')}" alt="" width="65" height="46"><span><strong>${event.time}</strong><small>${event.date}</small></span></a></td>
           <td>${escapeHtml(catName(event.catId))}</td><td class="type-column">${event.kind}</td>
           <td>${event.status ? (levelPill(event) || pill(event.status, 'amber')) : ''}</td>
         </tr>`;
-      }).join('')}</tbody></table>` : empty('No records found', visionVisits.length ? 'Try another search or filter.' : 'Completed camera visits will appear here automatically.')}
+      }).join('')}</tbody></table>` : empty('No records found', visionVisits.length ? 'Try changing or resetting the filters.' : 'Completed camera visits will appear here automatically.')}
     </section>
     <aside class="panel history-detail" aria-labelledby="history-detail-title">
-      <h2 id="history-detail-title">Record details</h2>
+      <div class="panel-heading">
+        <h2 id="history-detail-title">Record details</h2>
+        ${selected ? recordMenu(selected.id) : ''}
+      </div>
       <div id="history-selected">${selected ? historyRecordDetails(selected) : '<p class="fine">No record selected.</p>'}</div>
     </aside>
   </div>`;
@@ -587,13 +625,16 @@ function historyRecordDetails(event) {
     </dl>
     ${arrowLink('Open full record', '#detail/' + event.id)}`;
 }
+const observationOptions = [...new Set(Object.values(levelInfo).map(info => info.label)), 'No observation'];
 function history() {
-  const {date, cat, query} = state.filters;
+  const {date, cat, observation} = state.filters;
   return `${heading('History')}<p class="fine" id="vision-status" role="status">${escapeHtml(visitStatus)}</p><form id="history-filter" class="panel filter-bar">
-    <label>Search records<input type="search" name="query" value="${escapeHtml(query)}" placeholder="Cat, event or status"></label>
-    <button class="text-link" type="button" data-action="clear-history-search">Clear search</button>
-    <label>Date (Malaysia time)<input type="date" name="date" value="${escapeHtml(date)}"></label>
+    <label>Date<input type="date" name="date" value="${escapeHtml(date)}"></label>
     <label>Cat<select name="cat">${catOptions(cat,true)}</select></label>
+    <label>Observation<select name="observation">
+      <option value="">All observations</option>
+      ${observationOptions.map(label => `<option${label === observation ? ' selected' : ''}>${label}</option>`).join('')}
+    </select></label>
     <button class="text-link" type="button" data-action="reset-filters">Reset filters</button>
   </form><div id="history-results">${historyResults()}</div>`;
 }
@@ -690,7 +731,7 @@ function detail(identifier) {
       ['After the visit','waste-original.png'],
       ['Waste detection','detection.jpg'],
     ];
-    return `${arrowLink('Back to History','#history')}${heading('Camera visit',`${event.date} · ${event.time} MYT`)}
+    return `<div class="record-toolbar">${arrowLink('Back to History','#history')}${recordMenu(event.id)}</div>${heading('Camera visit',`${event.date} · ${event.time} MYT`)}
       ${aiObservation(event)}<div class="split-layout ${event.wasteDetected ? 'spaced' : ''}">${images.map(([label,file])=>`
         <article class="panel"><h2>${label}</h2><div class="snapshot full-frame"><img src="${visitImage(event,file)}" alt="${label}"></div>${file === 'cat.jpg' ? visitAssignment(event) : ''}${file === 'detection.jpg' && event.wasteDetected === false ? '<p class="fine spaced no-margin">No poop detected</p>' : ''}</article>
       `).join('')}</div>
@@ -927,7 +968,9 @@ document.addEventListener('click',event=>{
   if(event.target.closest('.skip-link')){event.preventDefault();$('#main').focus();return;}
   const close=event.target.closest('.close-dialog');
   if(close){close.closest('dialog').close();return;}
+  if (!event.target.closest('.record-menu')) $('.record-menu[open]')?.removeAttribute('open');
   const button=event.target.closest('[data-action]');
+  if (button?.dataset.action === 'delete-record') { deleteSelectedRecord(button.dataset.id); return; }
   if(button&&!button.disabled){
     const action=button.dataset.action;
     if (action === 'usb-run' || action === 'usb-stop') { requestMotor(action.slice(4)); return; }
@@ -979,14 +1022,6 @@ document.addEventListener('click',event=>{
       state.sortAscending=!state.sortAscending;
       refreshHistory('[data-action="history-sort"]');
     }
-    if(action==='clear-history-search'){
-      state.filters.query='';
-      const search=$('#history-filter').elements.query;
-      search.value='';
-      refreshHistory();
-      search.focus();
-    }
-
     if(action==='toggle-stream'){
       if(state.cameraStream){stopCameraStream();render();}
       else startCameraStream();
@@ -1008,15 +1043,11 @@ document.addEventListener('click',event=>{
     }
   }
   const historyRow=event.target.closest('[data-history-row]');
-  if(historyRow) {
-    const selected = visionVisits.find(record => record.id === historyRow.dataset.historyRow);
-    state.selectedRecordId = selected.id;
-    $$('[data-history-row]').forEach(row => {
-      const active = row === historyRow;
-      row.classList.toggle('selected-record', active);
-      $('[data-action="history-record"]', row).setAttribute('aria-pressed', active);
-    });
-    $('#history-selected').innerHTML = historyRecordDetails(selected);
+  if (historyRow) {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    state.selectedRecordId = historyRow.dataset.historyRow;
+    if (!event.target.closest('a')) location.hash = $('.history-record', historyRow).hash;
+    return;
   }
   if(event.target.closest('#more-button'))$('#more-dialog').showModal();
   if(event.target.closest('#more-dialog a'))$('#more-dialog').close();
@@ -1034,11 +1065,6 @@ document.addEventListener('input',event=>{
     }
   }
 });
-document.addEventListener('input', event => {
-  if(event.target.form?.id !== 'history-filter' || event.target.name !== 'query') return;
-  state.filters.query=event.target.value;
-  refreshHistory();
-});
 document.addEventListener('change',event=>{
   if (event.target.form?.id === 'visit-assignment' && event.target.name === 'cat') {
     const field = event.target.form.elements.catName;
@@ -1046,7 +1072,7 @@ document.addEventListener('change',event=>{
     field.closest('label').hidden = !field.required;
     if (field.required) field.focus();
   }
-  if(event.target.form?.id==='history-filter' && ['date','cat'].includes(event.target.name)){
+  if(event.target.form?.id==='history-filter' && ['date','cat','observation'].includes(event.target.name)){
     state.filters[event.target.name]=event.target.value;
     refreshHistory();
   }
@@ -1140,9 +1166,13 @@ document.addEventListener('submit',async event=>{
     $('#cat-dialog').close();render();toast('Cat profile saved.');
   }
 });
-window.addEventListener('hashchange',()=>{
+window.addEventListener('hashchange',event=>{
   if (currentRoute().page !== 'camera') stopCameraStream();
   render(true);
+  if (currentRoute().page === 'history' && new URL(event.oldURL).hash.startsWith('#detail/')) {
+    $('.selected-record .history-record')?.focus({preventScroll:true});
+    $('.selected-record')?.scrollIntoView({block:'nearest',behavior:'instant'});
+  }
 });
 window.addEventListener('pagehide',stopCameraStream);
 render();
