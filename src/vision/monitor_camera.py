@@ -14,6 +14,8 @@ INTERVAL = 2.0
 MIN_VISIT_TIME = 6.0
 CLEAR_TIME = 10.0
 MAX_FRAME_GAP = 4.0
+EXTRA_WASTE_PHOTOS = 2      # Extra frames kept for the AI when the first photo is unclear.
+EXTRA_PHOTO_GAP = 0.6
 
 
 class Visit:
@@ -69,7 +71,12 @@ def check_camera(source, model, confidence=0.35, fetch=None):
     return captured_at, photo_time, photo, len(cats)
 
 
-def save_waste_check(model, photo, photo_time, visit):
+def sharpness(image):
+    """Higher = sharper. Variance of the Laplacian, a common blur measure."""
+    return float(cv2.Laplacian(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var())
+
+
+def save_waste_check(model, photo, photo_time, visit, grab=None):
     result, report = predict_waste(model, photo, 0.32)
     output = ROOT / "outputs" / "vision" / datetime.now().strftime("auto-%Y%m%d-%H%M%S-%f")
     images = {
@@ -77,9 +84,19 @@ def save_waste_check(model, photo, photo_time, visit):
         "waste-original.png": photo,
         "detection.jpg": result.plot(),
     }
+    if report["waste_detected"] and grab:
+        # A few more frames, so the AI can retry on the clearest one if this photo is unclear.
+        for number in range(1, EXTRA_WASTE_PHOTOS + 1):
+            sleep(EXTRA_PHOTO_GAP)
+            extra = grab()
+            if extra is not None:
+                images[f"waste-extra-{number}.jpg"] = extra
+    extras = [name for name in images if name.startswith("waste-extra-")]
+    scores = {name: round(sharpness(images[name]), 1) for name in ["waste-original.png", *extras]}
     encoded_images = {}
     for name, image in images.items():
-        success, encoded = cv2.imencode("." + name.rsplit(".", 1)[1], image)
+        options = [cv2.IMWRITE_JPEG_QUALITY, 92] if name.startswith("waste-extra-") else []
+        success, encoded = cv2.imencode("." + name.rsplit(".", 1)[1], image, options)
         if not success:
             raise ValueError(f"Could not encode {name}")
         encoded_images[name] = encoded
@@ -99,6 +116,8 @@ def save_waste_check(model, photo, photo_time, visit):
         ),
         waste_photo="waste-original.png",
         waste_photo_at=photo_time.isoformat(),
+        waste_photo_sharpness=scores,
+        extra_waste_photos=sorted(extras, key=scores.get, reverse=True),
     )
     pending_report = output / "result.json.tmp"
     pending_report.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -144,6 +163,15 @@ def monitor(source, confidence=.35, *, cleaning=None, automatic=False, timed_mot
         Thread(target=sync_pawlog_in_background, daemon=True).start()
     visit = Visit()
     confirm_next_frame = False
+
+    def grab_clear_frame():
+        """One more post-visit frame, or None if it failed or a cat is back."""
+        try:
+            frame = fetch(source) if fetch else read_photo(source)
+            _, cats = predict_cat(cat_model, frame, confidence)
+            return None if cats else frame
+        except Exception:
+            return None
     print(f"Monitoring. Cat threshold: {confidence:.2f}. Press Ctrl+C to stop.", flush=True)
 
     pending_clean = None
@@ -177,14 +205,15 @@ def monitor(source, confidence=.35, *, cleaning=None, automatic=False, timed_mot
             elif ready and confirm_next_frame:
                 if timed_motor:
                     try:
-                        save_waste_check(waste_model, photo, photo_time, visit)
+                        save_waste_check(waste_model, photo, photo_time, visit, grab_clear_frame)
                     except Exception as error:
                         print(f"Waste check failed: {error}", flush=True)
-                    pending_clean = captured_at
+                    # Measured after the extra photos, so the next fresh frame still counts.
+                    pending_clean = monotonic()
                 else:
-                    waste = save_waste_check(waste_model, photo, photo_time, visit)
+                    waste = save_waste_check(waste_model, photo, photo_time, visit, grab_clear_frame)
                     if automatic and waste:
-                        pending_clean = captured_at
+                        pending_clean = monotonic()
                 visit = Visit()
                 ready = False
             elif ready:
@@ -193,7 +222,7 @@ def monitor(source, confidence=.35, *, cleaning=None, automatic=False, timed_mot
                 print(f"Cat not detected | Clear window: {captured_at - visit.clear_since:.1f}s", flush=True)
             confirm_next_frame = ready
         except Exception as error:
-            if timed_motor and timed_motor.running:
+            if timed_motor and timed_motor.running and not timed_motor.manual:
                 timed_motor.blocked = True
                 try:
                     timed_motor.stop()

@@ -71,6 +71,7 @@ def observe_stool(photo: Path) -> dict[str, str]:
         raise ValueError('Groq API key is missing.')
     model = config.get('GROQ_VISION_MODEL') or 'qwen/qwen3.8-27b'
     data = base64.b64encode(photo.read_bytes()).decode('ascii')
+    mime = 'image/jpeg' if photo.suffix.lower() in ('.jpg', '.jpeg') else 'image/png'
     fields = ('color', 'shape', 'visible_details', 'limitations')
     categories = {
         'appearance': ('typical', 'atypical', 'unclear'),
@@ -99,7 +100,7 @@ def observe_stool(photo: Path) -> dict[str, str]:
             )},
             {'role': 'user', 'content': [
                 {'type': 'text', 'text': 'Describe visible stool evidence in this single image as JSON.'},
-                {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{data}'}},
+                {'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{data}'}},
             ]},
         ],
     })

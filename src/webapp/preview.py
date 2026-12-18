@@ -8,17 +8,58 @@ import re
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from urllib.parse import urlsplit
 
 WEB = Path(__file__).resolve().parent
 VISITS = WEB.parents[1] / 'outputs' / 'vision'
 VISIT_ID = re.compile(r'auto-\d{8}-\d{6}-\d{6}')
 IMAGES = ('cat.jpg', 'waste-original.png', 'detection.jpg')
+EXTRA_IMAGES = ('waste-extra-1.jpg', 'waste-extra-2.jpg')
+# Local dashboard copy of the cat profiles and visit assignments (the hosted site keeps them in D1).
+IDENTITIES = VISITS / '.pawlog-identities.json'
+CAT_ID = re.compile(r'[A-Za-z0-9-]{1,64}')
+PHOTO = re.compile(r'data:image/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}|/static/assets/[a-z0-9-]+\.(jpg|png)')
+identity_lock = Lock()
+
+
+def load_identities():
+    try:
+        data = json.loads(IDENTITIES.read_text(encoding='utf-8'))
+        if isinstance(data.get('cats'), list) and isinstance(data.get('assignments'), dict):
+            return data
+    except (OSError, ValueError, AttributeError):
+        pass
+    return {'cats': [], 'assignments': {}}
+
+
+def save_identities(data):
+    VISITS.mkdir(parents=True, exist_ok=True)
+    pending = IDENTITIES.with_suffix('.tmp')
+    pending.write_text(json.dumps(data), encoding='utf-8')
+    pending.replace(IDENTITIES)
+
+
+def valid_cat(cat):
+    if not isinstance(cat, dict):
+        return None
+    name = cat.get('name').strip() if isinstance(cat.get('name'), str) else ''
+    breed = cat.get('breed').strip() if isinstance(cat.get('breed'), str) else ''
+    photo = cat.get('photo') if isinstance(cat.get('photo'), str) else ''
+    age = cat.get('age')
+    age = None if age in ('', None) else age
+    if not name or len(name) > 60 or len(breed) > 60:
+        return None
+    if age is not None and (isinstance(age, bool) or not isinstance(age, (int, float)) or not 0 <= age <= 35):
+        return None
+    if photo and (len(photo) > 250_000 or not PHOTO.fullmatch(photo)):
+        return None
+    return {'name': name, 'age': '' if age is None else age, 'breed': breed, 'photo': photo}
 
 
 def visit_records():
     records = []
+    assignments = load_identities()['assignments']
     for folder in sorted(VISITS.glob('auto-*'), reverse=True):
         if not VISIT_ID.fullmatch(folder.name) or folder.is_symlink():
             continue
@@ -32,7 +73,11 @@ def visit_records():
                 continue
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        records.append({'id': folder.name, 'capturedAt': captured_at, 'wasteDetected': detected})
+        records.append({'id': folder.name, 'capturedAt': captured_at, 'wasteDetected': detected,
+                        'catId': assignments.get(folder.name, '')})
+        presence = report.get('observed_presence_seconds')
+        if isinstance(presence, (int, float)) and not isinstance(presence, bool):
+            records[-1]['presenceSeconds'] = presence
         try:
             observation = json.loads((folder / '.pawlog-health-observation.json').read_text(encoding='utf-8'))
             if isinstance(observation, dict):
@@ -51,34 +96,110 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def do_POST(self):
+    def local_origin(self):
         host = f'127.0.0.1:{self.server.server_port}'
         if self.headers.get('Host') != host or self.headers.get('Origin') != f'http://{host}':
             self.send_json({'error': 'Open PawLog at its local 127.0.0.1 address.'}, 403)
+            return False
+        return True
+
+    def read_json(self, limit):
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            length = 0
+        if not 0 < length <= limit:
+            self.send_json({'error': 'Invalid request size'}, 413)
+            return None
+        try:
+            return json.loads(self.rfile.read(length))
+        except ValueError:
+            self.send_json({'error': 'Invalid JSON'}, 400)
+            return None
+
+    def do_PUT(self):
+        if not self.local_origin():
             return
-        cleaning = self.server.cleaning
+        path = urlsplit(self.path).path
+        parts = path.split('/')
+        if len(parts) == 4 and parts[1:3] == ['api', 'cats'] and CAT_ID.fullmatch(parts[3]):
+            body = self.read_json(300_000)
+            if body is None:
+                return
+            cat = valid_cat(body)
+            if cat is None:
+                self.send_json({'error': 'Invalid cat profile'}, 400)
+                return
+            with identity_lock:
+                data = load_identities()
+                others = [item for item in data['cats'] if item.get('id') != parts[3]]
+                if len(others) >= 20:
+                    self.send_json({'error': 'Too many cats'}, 409)
+                    return
+                existing = next((index for index, item in enumerate(data['cats']) if item.get('id') == parts[3]), None)
+                if existing is None:
+                    data['cats'].append({'id': parts[3], **cat})
+                else:
+                    data['cats'][existing] = {'id': parts[3], **cat}
+                save_identities(data)
+            self.send_json({'id': parts[3]})
+            return
+        if len(parts) == 5 and parts[1:3] == ['api', 'vision-visits'] and VISIT_ID.fullmatch(parts[3]) and parts[4] == 'cat':
+            body = self.read_json(200)
+            if body is None:
+                return
+            cat_id = body.get('catId') if isinstance(body, dict) else None
+            if cat_id != '' and (not isinstance(cat_id, str) or not CAT_ID.fullmatch(cat_id)):
+                self.send_json({'error': 'Invalid cat'}, 400)
+                return
+            if not (VISITS / parts[3] / 'result.json').is_file():
+                self.send_json({'error': 'Visit not found'}, 404)
+                return
+            with identity_lock:
+                data = load_identities()
+                if cat_id and not any(item.get('id') == cat_id for item in data['cats']):
+                    self.send_json({'error': 'Cat not found'}, 404)
+                    return
+                if cat_id:
+                    data['assignments'][parts[3]] = cat_id
+                else:
+                    data['assignments'].pop(parts[3], None)
+                save_identities(data)
+            self.send_json({'id': parts[3], 'catId': cat_id})
+            return
+        self.send_json({'error': 'Not found'}, 404)
+
+    def do_POST(self):
+        if not self.local_origin():
+            return
+        cleaning = self.server.cleaning or self.server.demo
         if not cleaning or self.path not in ('/api/local/run', '/api/local/stop'):
             self.send_json({'error': 'USB controls are unavailable.'}, 404)
         elif self.path == '/api/local/stop':
-            cleaning.stop()
+            getattr(cleaning, 'stop_button', cleaning.stop)()
             self.send_json({'message': 'Stop requested'})
         elif cleaning.run_once():
             self.send_json({'message': 'Start requested'})
+        elif cleaning is self.server.demo:
+            self.send_json({'error': 'Motor is busy or the Arduino is not connected.'}, 409)
         else:
             self.send_json({'error': 'Start blocked. Check the camera, occupancy sensor and tray position.'}, 409)
 
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == '/api/local/device':
-            cleaning = self.server.cleaning
+            cleaning = self.server.cleaning or self.server.demo
             self.send_json(cleaning.snapshot() if cleaning else {})
             return
         if path == '/api/vision-visits':
             self.send_json(visit_records())
             return
+        if path == '/api/cats':
+            self.send_json(load_identities()['cats'])
+            return
         if path.startswith('/visit-image/'):
             parts = path.split('/')
-            if len(parts) == 4 and VISIT_ID.fullmatch(parts[2]) and parts[3] in IMAGES:
+            if len(parts) == 4 and VISIT_ID.fullmatch(parts[2]) and parts[3] in IMAGES + EXTRA_IMAGES:
                 image = VISITS / parts[2] / parts[3]
                 if image.is_file() and image.resolve() == image:
                     data = image.read_bytes()
@@ -116,6 +237,8 @@ def main():
     ports = parser.add_mutually_exclusive_group()
     ports.add_argument('--arduino', help='USB port for PawLogController, e.g. COM3')
     ports.add_argument('--motor-test', metavar='COM_PORT', help='Start one timed MotorTest cycle after each camera-confirmed visit')
+    ports.add_argument('--demo-motor', metavar='COM_PORT',
+                       help='Demo mode: enable the Cleaning page button to run the MotorTest or LimitSwitchMotor sketch')
     parser.add_argument('--empty-range', nargs=2, type=int, metavar=('MIN_CM', 'MAX_CM'))
     parser.add_argument('--auto-clean', action='store_true')
     parser.add_argument('--sync', action=argparse.BooleanOptionalAction, default=None,
@@ -134,10 +257,19 @@ def main():
 
     server = ThreadingHTTPServer(('127.0.0.1', args.port), partial(PreviewHandler, directory=str(WEB)))
     server.cleaning = None
+    server.demo = None
     workers = []
     done = Event()
     link = None
     motor = None
+    if args.demo_motor:
+        import sys
+
+        sys.path.insert(0, str(WEB.parent / 'vision'))
+        from demo_motor import DemoMotor
+
+        server.demo = DemoMotor(args.demo_motor)
+        workers.append(Thread(target=server.demo.loop, daemon=True))
     if args.camera:
         from .vision import camera_address, fetch_photo
         import sys
@@ -179,7 +311,10 @@ def main():
             except (OSError, RuntimeError) as error:
                 parser.exit(1, f'MotorTest ({args.motor_test}): {error}\n')
             print(f'MotorTest verified on {args.motor_test}.', flush=True)
+            server.demo = motor
         print(f'PawLog UI preview: http://127.0.0.1:{args.port}', flush=True)
+        if server.demo:
+            print(f'Motor button: open http://127.0.0.1:{args.port}/#cleaning', flush=True)
         print('Local vision records are loaded from outputs/vision. Ctrl+C to stop.', flush=True)
         for worker in workers:
             worker.start()
@@ -191,6 +326,8 @@ def main():
         done.set()
         if server.cleaning:
             server.cleaning.closed.set()
+        if server.demo:
+            server.demo.closed.set()
         for worker in started_workers:
             worker.join(timeout=2)
         if link is not None:
